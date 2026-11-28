@@ -229,6 +229,7 @@ Explore our extensive list of cutting-edge RAG techniques:
 | 36 | Advanced 🔬 | MemoRAG | [<img src="https://img.shields.io/badge/GitHub-View-blue" height="20">](https://github.com/NirDiamant/RAG_TECHNIQUES/blob/main/all_rag_techniques/memorag.ipynb) [<img src="https://colab.research.google.com/assets/colab-badge.svg" height="20">](https://colab.research.google.com/github/NirDiamant/RAG_Techniques/blob/main/all_rag_techniques/memorag.ipynb) |
 | 37 | Special Technique 🌟 | Sophisticated Controllable Agent | [<img src="https://img.shields.io/badge/GitHub-View-blue" height="20">](https://github.com/NirDiamant/Controllable-RAG-Agent) |
 | 38 | Foundational 🌱 | Document Parsing with Mistral OCR 4.1 (sponsored by Mistral AI) | [<img src="https://img.shields.io/badge/GitHub-View-blue" height="20">](https://github.com/NirDiamant/RAG_Techniques/blob/main/all_rag_techniques/document_parsing_with_mistral_ocr.ipynb) [<img src="https://colab.research.google.com/assets/colab-badge.svg" height="20">](https://colab.research.google.com/github/NirDiamant/RAG_Techniques/blob/main/all_rag_techniques/document_parsing_with_mistral_ocr.ipynb) |
+| 39 | Advanced Architecture 🏗️ | Graph-Expanded Retrieval on a Persistent Graph Database (HydraDB) | [<img src="https://img.shields.io/badge/GitHub-View-blue" height="20">](https://github.com/NirDiamant/RAG_Techniques/blob/main/all_rag_techniques/graph_rag_hydradb.ipynb) [<img src="https://colab.research.google.com/assets/colab-badge.svg" height="20">](https://colab.research.google.com/github/NirDiamant/RAG_Techniques/blob/main/all_rag_techniques/graph_rag_hydradb.ipynb) |
 
 ### 🌱 Foundational RAG Techniques
 
@@ -667,6 +668,16 @@ Explore our extensive list of cutting-edge RAG techniques:
 
     #### Implementation 🛠️
     Extract entities and relationships per chunk into a merged knowledge graph, embed entity and relation profiles into two vector indexes, split the query into low-level and high-level keywords, then retrieve the matching entities and relations (plus their source chunks) to build the context.
+
+39. Graph-Expanded Retrieval on a Persistent Graph Database (HydraDB) 🗄️
+    - **LangChain**: [<img src="https://img.shields.io/badge/GitHub-View-blue" height="20">](https://github.com/NirDiamant/RAG_Techniques/blob/main/all_rag_techniques/graph_rag_hydradb.ipynb) [<img src="https://colab.research.google.com/assets/colab-badge.svg" height="20">](https://colab.research.google.com/github/NirDiamant/RAG_Techniques/blob/main/all_rag_techniques/graph_rag_hydradb.ipynb)
+    - **[Runnable Script](all_rag_techniques_runnable_scripts/graph_rag_hydradb.py)**
+
+    #### Overview 🔎
+    Vector search finds a few entry chunks, then a graph database expands them. The graph is written to a HydraDB server and queried with Cypher, so it is still there after the kernel stops. FAISS still holds the vectors, because HydraDB has no vector index.
+
+    #### Implementation 🛠️
+    Extract entities and relations per chunk, store them as integer-id nodes and edges, take the top FAISS chunks as seeds, walk RELATED edges two hops in either direction, and add the chunks that mention the entities you reached. The comparison uses a constructed corpus, so the fact that bridges the question sits in a chunk that shares little wording with the question.
 
 ## 🌟 Special Advanced Technique 🌟
 
