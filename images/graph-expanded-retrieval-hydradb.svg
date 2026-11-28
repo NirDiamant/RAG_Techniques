@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="760" viewBox="0 0 920 760" role="img" aria-labelledby="title desc">
+  <title id="title">Graph-expanded retrieval on HydraDB</title>
+  <desc id="desc">A question is embedded in FAISS to find entry chunks, those chunks name seed entities in HydraDB, a two-hop Cypher walk finds more entities, and chunks that mention them are added to the context.</desc>
+  <style>
+    .box { fill: #ECECFF; stroke: #9370DB; stroke-width: 1.5; }
+    .store { fill: #ffffde; stroke: #aaaa33; stroke-width: 1.5; }
+    .label { font-family: "Trebuchet MS", Verdana, sans-serif; font-size: 16px; fill: #333333; }
+    .small { font-family: "Trebuchet MS", Verdana, sans-serif; font-size: 13px; fill: #333333; }
+    .arrow { stroke: #333333; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#333333"/>
+    </marker>
+  </defs>
+
+  <rect class="box" x="250" y="24" width="420" height="52" rx="4"/>
+  <text class="label" x="460" y="55" text-anchor="middle">Question</text>
+
+  <line class="arrow" x1="460" y1="76" x2="460" y2="112"/>
+
+  <rect class="store" x="210" y="112" width="500" height="72" rx="4"/>
+  <text class="label" x="460" y="140" text-anchor="middle">FAISS on the client</text>
+  <text class="small" x="460" y="162" text-anchor="middle">top-k chunks whose wording is close to the question</text>
+
+  <line class="arrow" x1="460" y1="184" x2="460" y2="220"/>
+
+  <rect class="box" x="180" y="220" width="560" height="72" rx="4"/>
+  <text class="label" x="460" y="248" text-anchor="middle">Seed entities</text>
+  <text class="small" x="460" y="270" text-anchor="middle">entities the entry chunks mention, plus names in the question</text>
+
+  <line class="arrow" x1="460" y1="292" x2="460" y2="328"/>
+
+  <rect class="store" x="140" y="328" width="640" height="92" rx="4"/>
+  <text class="label" x="460" y="358" text-anchor="middle">HydraDB: two-hop RELATED walk</text>
+  <text class="small" x="460" y="380" text-anchor="middle">one hop out and one hop in, repeated once, because undirected walks are rejected</text>
+  <text class="small" x="460" y="400" text-anchor="middle">the graph is on the server and survives a kernel restart</text>
+
+  <line class="arrow" x1="460" y1="420" x2="460" y2="456"/>
+
+  <rect class="box" x="170" y="456" width="580" height="72" rx="4"/>
+  <text class="label" x="460" y="484" text-anchor="middle">Chunks that mention the new entities</text>
+  <text class="small" x="460" y="506" text-anchor="middle">ranked by how many of those entities they mention</text>
+
+  <line class="arrow" x1="460" y1="528" x2="460" y2="564"/>
+
+  <rect class="box" x="200" y="564" width="520" height="72" rx="4"/>
+  <text class="label" x="460" y="592" text-anchor="middle">Entry chunks plus graph chunks</text>
+  <text class="small" x="460" y="614" text-anchor="middle">the model answers from that context only</text>
+
+  <line class="arrow" x1="460" y1="636" x2="460" y2="672"/>
+
+  <rect class="store" x="270" y="672" width="380" height="52" rx="4"/>
+  <text class="label" x="460" y="703" text-anchor="middle">Answer, with the chunk ids that produced it</text>
+</svg>
