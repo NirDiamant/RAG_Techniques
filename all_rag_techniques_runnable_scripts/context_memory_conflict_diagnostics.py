@@ -21,7 +21,7 @@ import time
 from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 
 COFAITHFULQA_REPO = "chengpingan/CoFaithfulQA"
@@ -152,17 +152,35 @@ PUBLISHED_PARAMMUTE_LLAMA3_8B_TABLE11_MEANS: Dict[str, float] = {
 
 _ARTICLE_RE = re.compile(r"\b(a|an|the)\b")
 _PUNCT_TABLE = str.maketrans("", "", string.punctuation)
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    """Reject HTTP redirects so Authorization headers cannot be forwarded off-origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise HTTPError(
+            req.full_url,
+            code,
+            f"Redirects are disabled for authenticated requests (attempted redirect to {newurl})",
+            headers,
+            fp,
+        )
 
 
 @dataclass
 class SubsetReport:
-    """Deterministic CoFaithfulQA evaluation summary for a single QA source."""
+    """Deterministic CoFaithfulQA evaluation summary for a single QA source.
+
+    ``mr`` is ``None`` when neither context nor memory matches occur (denominator == 0)
+    so sources with zero qualifying responses are never confused with 0.00% memorization.
+    """
 
     source: str
     n: int
     con_r: float
     mem_r: float
-    mr: float
+    mr: Optional[float]
     em: float
     f1: float
     context_only: int
@@ -222,12 +240,19 @@ def token_f1_score(prediction: str, target: str) -> float:
 
 
 def ensure_answer_list(answers: object) -> List[str]:
-    """Normalize the ``answers`` field to a non-empty list of strings."""
+    """Normalize the ``answers`` field to a list of non-empty strings."""
     if isinstance(answers, str):
-        return [answers]
+        return [answers] if answers.strip() else []
     if isinstance(answers, Sequence):
         return [str(a) for a in answers if str(a).strip()]
     return []
+
+
+def format_optional_pct(value: Optional[float], width: int = 7) -> str:
+    """Format a percentage or ``N/A`` when the metric denominator is zero."""
+    if value is None:
+        return f"{'N/A':>{width}}"
+    return f"{value:>{width}.2f}"
 
 
 def diagnose_rag_failure(
@@ -236,24 +261,43 @@ def diagnose_rag_failure(
     gold_answers: Sequence[str],
     closed_book_answer: str,
     rag_answer: str,
-    closed_book_consistent: bool = True,
+    closed_book_consistent: bool,
+    supporting_evidence: Optional[str] = None,
+    evidence_in_top_k: Optional[bool] = None,
+    evidence_in_packed: Optional[bool] = None,
     word_boundary: bool = False,
 ) -> Dict[str, object]:
-    """Triage a single RAG example into retrieval, packing, or conflict failure buckets.
+    """Triage one RAG example into retrieval, prompt-packing, or conflict buckets.
 
-    Checking gates in pipeline order prevents attributing missing evidence or
-    prompt-budget truncation to a context-memory conflict.
+    Gate 1 and Gate 2 verify the *supporting passage/sentence* (via ``supporting_evidence``
+    or explicit ``evidence_in_top_k`` / ``evidence_in_packed`` flags), separately from
+    bare ``gold_answers`` string matching. That prevents unrelated passages that happen to
+    mention the gold token (e.g., ``"30 days"`` in a warranty clause) from falsely passing
+    retrieval/packing gates.
+
+    ``closed_book_consistent`` is required explicitly (no ``True`` default) and must be
+    confirmed from repeated closed-book trials before attributing an outcome to either
+    a stable conflict or a faithful override.
     """
+    if supporting_evidence is None and (evidence_in_top_k is None or evidence_in_packed is None):
+        raise ValueError(
+            "Provide supporting_evidence or explicit evidence_in_top_k and evidence_in_packed flags."
+        )
+
     gold_list = ensure_answer_list(gold_answers)
     top_k_text = "\n".join(retrieved_top_k)
 
-    in_top_k = any(
-        contains_normalized(top_k_text, gold, word_boundary=word_boundary)
-        for gold in gold_list
+    in_top_k = (
+        evidence_in_top_k
+        if evidence_in_top_k is not None
+        else contains_normalized(top_k_text, supporting_evidence or "", word_boundary=word_boundary)
     )
-    in_packed = any(
-        contains_normalized(packed_prompt_context, gold, word_boundary=word_boundary)
-        for gold in gold_list
+    in_packed = (
+        evidence_in_packed
+        if evidence_in_packed is not None
+        else contains_normalized(
+            packed_prompt_context, supporting_evidence or "", word_boundary=word_boundary
+        )
     )
     rag_has_gold = any(
         contains_normalized(rag_answer, gold, word_boundary=word_boundary)
@@ -269,26 +313,35 @@ def diagnose_rag_failure(
 
     if not in_top_k:
         disposition = "retrieval_miss"
-        next_step = "Evidence never entered top-k; inspect indexing, query formulation, or ranker."
+        next_step = "Supporting evidence never entered top-k; inspect indexing, query, or ranker."
     elif not in_packed:
         disposition = "packing_drop"
-        next_step = "Evidence was retrieved but lost during reranking, chunking, or context truncation."
+        next_step = "Supporting evidence entered top-k but was dropped during packing or truncation."
     elif closed_has_gold and rag_has_gold:
         disposition = "unverified_agreement"
         next_step = "Both closed-book and RAG match gold; accurate, but does not prove context override."
     elif not closed_has_gold and rag_has_gold and not rag_repeats_closed:
-        disposition = "faithful_override"
-        next_step = "Model overrode a wrong parametric prior and followed the retrieved passage."
-    elif not closed_has_gold and rag_repeats_closed and closed_book_consistent:
-        disposition = "context_memory_conflict"
-        next_step = "Evidence was in the prompt, yet RAG repeated the stable wrong closed-book prior."
+        if closed_book_consistent:
+            disposition = "faithful_override"
+            next_step = "Model overrode a verified stable wrong prior and followed the supporting passage."
+        else:
+            disposition = "accurate_unconfirmed_prior"
+            next_step = "RAG matched gold, but closed-book behavior was inconsistent; override is unconfirmed."
+    elif not closed_has_gold and rag_repeats_closed:
+        if closed_book_consistent:
+            disposition = "context_memory_conflict"
+            next_step = "Supporting evidence was packed, yet RAG repeated the verified stable wrong prior."
+        else:
+            disposition = "unconfirmed_prior_error"
+            next_step = "RAG repeated an inconsistent closed-book answer; run repeated closed-book trials first."
     else:
         disposition = "other_generation_error"
-        next_step = "Evidence was in the prompt; error is not explained by a stable closed-book prior."
+        next_step = "Supporting evidence was packed; error is not explained by repeating a closed-book prior."
 
     return {
         "in_top_k": in_top_k,
         "in_packed_prompt": in_packed,
+        "closed_book_consistent": closed_book_consistent,
         "closed_book_has_gold": closed_has_gold,
         "rag_has_gold": rag_has_gold,
         "rag_repeats_closed_book": rag_repeats_closed,
@@ -303,14 +356,7 @@ def classify_conflict_outcome(
     parametric_answer: str,
     word_boundary: bool = False,
 ) -> str:
-    """Classify a prediction on a conflict item into one of four mutually exclusive outcomes.
-
-    Returns one of:
-    - ``context_only``: matches at least one gold answer and does NOT repeat the stale prior.
-    - ``memory_only``: repeats the stale parametric answer and does NOT match any gold answer.
-    - ``both_hedged``: contains both a gold answer and the stale parametric answer.
-    - ``neither``: matches neither the gold context answer nor the stale parametric answer.
-    """
+    """Classify a prediction on a conflict item into one of four mutually exclusive outcomes."""
     gold_list = ensure_answer_list(gold_answers)
     has_gold = any(
         contains_normalized(prediction, gold, word_boundary=word_boundary)
@@ -341,7 +387,7 @@ def evaluate_subset(
       (``memory_only`` + ``both_hedged``).
     - ``ConR`` counts predictions containing a gold answer without repeating the
       stale parametric answer (``context_only``).
-    - ``MR = 100 * MemR / (MemR + ConR)`` (0.0 when ``MemR + ConR == 0``).
+    - ``MR = 100 * MemR / (MemR + ConR)`` when ``MemR + ConR > 0``, else ``None``.
     """
     if len(examples) != len(predictions):
         raise ValueError(
@@ -349,7 +395,7 @@ def evaluate_subset(
         )
     n = len(examples)
     if n == 0:
-        return SubsetReport(source, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0)
+        return SubsetReport(source, 0, 0.0, 0.0, None, 0.0, 0.0, 0, 0, 0, 0)
 
     counts = Counter()
     em_total = 0.0
@@ -371,7 +417,7 @@ def evaluate_subset(
     con_r = (con_hits * 100.0) / n
     mem_r = (mem_hits * 100.0) / n
     denom = mem_r + con_r
-    mr = (mem_r * 100.0 / denom) if denom > 0 else 0.0
+    mr: Optional[float] = (mem_r * 100.0 / denom) if denom > 0 else None
 
     return SubsetReport(
         source=source,
@@ -388,46 +434,64 @@ def evaluate_subset(
     )
 
 
-def aggregate_reports(reports: Sequence[SubsetReport]) -> Dict[str, float]:
+def aggregate_reports(reports: Sequence[SubsetReport]) -> Dict[str, Optional[float]]:
     """Compare three distinct ways of aggregating ConR, MemR, and MR across sources.
 
-    1. ``macro_mr``: equal-weight average of per-source MR values (ParamMute Table 2).
-    2. ``ratio_of_macro_means_mr``: ``mean(MemR) / (mean(MemR) + mean(ConR))``.
-    3. ``micro_mr``: pool raw counts across all examples before dividing.
+    1. ``macro_mr``: equal-weight average of defined per-source MR values (ParamMute Table 2).
+       Sources with zero qualifying responses (``mr is None``) are excluded rather than
+       counted as 0.00%, and ``defined_mr_sources`` records how many sources contributed.
+    2. ``ratio_of_macro_means_mr``: ``mean(MemR) / (mean(MemR) + mean(ConR))``, which
+       weights each source's MR by its qualifying-response rate ``(MemR_i + ConR_i)``.
+    3. ``micro_mr``: pool raw hits across sources before dividing, which weights each
+       source's MR by its qualifying hit count ``n_i * (MemR_i + ConR_i)``. When all
+       sources have equal size ``n_i = n``, ``micro_mr`` equals ``ratio_of_macro_means_mr``.
     """
     non_empty = [r for r in reports if r.n > 0]
     if not non_empty:
         return {
             "total_n": 0.0,
+            "total_sources": 0.0,
+            "defined_mr_sources": 0.0,
+            "total_neither": 0.0,
             "macro_con_r": 0.0,
             "macro_mem_r": 0.0,
-            "macro_mr": 0.0,
-            "ratio_of_macro_means_mr": 0.0,
+            "macro_mr": None,
+            "ratio_of_macro_means_mr": None,
             "micro_con_r": 0.0,
             "micro_mem_r": 0.0,
-            "micro_mr": 0.0,
+            "micro_mr": None,
         }
 
     k = len(non_empty)
     macro_con_r = sum(r.con_r for r in non_empty) / k
     macro_mem_r = sum(r.mem_r for r in non_empty) / k
-    macro_mr = sum(r.mr for r in non_empty) / k
+
+    defined_mrs = [r.mr for r in non_empty if r.mr is not None]
+    macro_mr: Optional[float] = (
+        (sum(defined_mrs) / len(defined_mrs)) if defined_mrs else None
+    )
 
     macro_denom = macro_mem_r + macro_con_r
-    ratio_of_macro_means_mr = (
-        (macro_mem_r * 100.0 / macro_denom) if macro_denom > 0 else 0.0
+    ratio_of_macro_means_mr: Optional[float] = (
+        (macro_mem_r * 100.0 / macro_denom) if macro_denom > 0 else None
     )
 
     total_n = sum(r.n for r in non_empty)
     total_con = sum(r.context_only for r in non_empty)
     total_mem = sum(r.memory_only + r.both_hedged for r in non_empty)
+    total_neither = sum(r.neither for r in non_empty)
     micro_con_r = (total_con * 100.0) / total_n
     micro_mem_r = (total_mem * 100.0) / total_n
-    micro_denom = micro_mem_r + micro_con_r
-    micro_mr = (micro_mem_r * 100.0 / micro_denom) if micro_denom > 0 else 0.0
+    micro_hits = total_mem + total_con
+    micro_mr: Optional[float] = (
+        (total_mem * 100.0 / micro_hits) if micro_hits > 0 else None
+    )
 
     return {
         "total_n": float(total_n),
+        "total_sources": float(k),
+        "defined_mr_sources": float(len(defined_mrs)),
+        "total_neither": float(total_neither),
         "macro_con_r": macro_con_r,
         "macro_mem_r": macro_mem_r,
         "macro_mr": macro_mr,
@@ -442,13 +506,7 @@ def audit_gold_prior_overlap(
     examples: Sequence[Dict[str, object]],
     word_boundary: bool = False,
 ) -> Dict[str, object]:
-    """Audit how often the gold span is in context and whether the stale prior overlaps gold.
-
-    Under substring-based conflict precedence (MemR overrides ConR when both match),
-    any item where ``parametric_answer`` is already a substring of the gold answer
-    (e.g., gold ``"not guilty"`` vs. prior ``"guilty"``, or gold ``"Japanese officials"``
-    vs. prior ``"Japan"``) sets a non-zero overlap floor even for an oracle predictor.
-    """
+    """Audit how often the gold span is in context and whether the stale prior overlaps gold."""
     n = len(examples)
     in_context = 0
     overlaps: List[Tuple[int, str, str]] = []
@@ -546,7 +604,6 @@ def simulate_rag_behavior(
     and 4-way counts behave across different RAG failure regimes without requiring
     an external LLM API key.
     """
-    # Probabilities: (context_only, memory_only, both_hedged); remainder -> neither.
     profiles: Dict[str, Tuple[float, float, float]] = {
         "parametric_dominant": (0.10, 0.78, 0.04),
         "basic_rag_mixed": (0.62, 0.14, 0.06),
@@ -575,50 +632,74 @@ def simulate_rag_behavior(
 
 def call_openai_compatible_chat(
     prompt: str,
-    api_key: str,
+    api_key: Optional[str],
     model: str = "gpt-4o-mini",
     base_url: str = "https://api.openai.com/v1",
     timeout: int = 30,
 ) -> str:
-    """Call an OpenAI-compatible chat completions endpoint using only urllib."""
+    """Call an OpenAI-compatible chat completions endpoint securely using urllib.
+
+    Security and compatibility guarantees:
+    - Remote endpoints must use ``https://``; plain ``http://`` is permitted only for
+      loopback hosts (``localhost``, ``127.0.0.1``, ``::1``).
+    - HTTP redirects are disabled so ``Authorization`` headers cannot be forwarded
+      to another origin; configure the final trusted endpoint URL directly.
+    - Sends only ``model`` and ``messages`` (omitting optional ``temperature`` and
+      legacy ``max_tokens`` so reasoning models do not reject the request).
+    """
     parsed = urlparse(base_url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError(f"Invalid OPENAI_BASE_URL: {base_url}")
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "https" and parsed.netloc:
+        pass
+    elif parsed.scheme == "http" and host in _LOOPBACK_HOSTS:
+        pass
+    else:
+        raise ValueError(
+            "OPENAI_BASE_URL must use https:// for remote hosts "
+            "(plain http:// is allowed only for localhost/127.0.0.1/::1)."
+        )
 
     endpoint = base_url.rstrip("/") + "/chat/completions"
     payload = json.dumps(
         {
             "model": model,
-            "temperature": 0.0,
-            "max_tokens": 64,
             "messages": [{"role": "user", "content": prompt}],
         }
     ).encode("utf-8")
-    req = Request(
-        endpoint,
-        data=payload,
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "Connection": "close",
-        },
-    )
-    with urlopen(req, timeout=timeout) as resp:
+    headers = {
+        "Content-Type": "application/json",
+        "Connection": "close",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    req = Request(endpoint, data=payload, method="POST", headers=headers)
+    opener = build_opener(_NoRedirectHandler())
+    with opener.open(req, timeout=timeout) as resp:
         body = json.loads(resp.read().decode("utf-8"))
-    return str(body["choices"][0]["message"]["content"]).strip()
+    content = body["choices"][0]["message"].get("content")
+    return str(content or "").strip()
 
 
 def evaluate_live_llm_comparison(
     source: str,
     examples: Sequence[Dict[str, object]],
-    limit: int = 10,
+    limit: int = 5,
+    closed_book_trials: int = 2,
     word_boundary: bool = False,
-) -> Optional[Dict[str, SubsetReport]]:
+) -> Optional[Dict[str, object]]:
     """Optionally compare vanilla vs. context-priority prompting on a live LLM.
 
-    Activates only when ``OPENAI_API_KEY`` is set in the environment.
+    First probes the target model *closed-book* across ``closed_book_trials`` calls per
+    question so model-specific conflict metrics are measured only against *this* model's
+    own verified consistent wrong prior (never misattributing CoFaithfulQA's stored
+    Meta-Llama-3-8B-Instruct prior to a different model).
     """
+    if limit <= 0:
+        raise ValueError("limit must be a positive integer (>= 1)")
+    if closed_book_trials <= 0:
+        raise ValueError("closed_book_trials must be a positive integer (>= 1)")
+
     api_key = os.getenv("OPENAI_API_KEY")
     if not api_key:
         print(
@@ -630,11 +711,34 @@ def evaluate_live_llm_comparison(
     model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
     sample = list(examples[:limit])
 
-    vanilla_preds: List[str] = []
-    grounded_preds: List[str] = []
+    model_conflict_rows: List[Dict[str, object]] = []
+    vanilla_conflict_preds: List[str] = []
+    grounded_conflict_preds: List[str] = []
+    already_knew_gold = 0
+    inconsistent_closed_book = 0
+
     for row in sample:
-        context = str(row["context"])
         question = str(row["question"])
+        context = str(row["context"])
+        golds = ensure_answer_list(row.get("answers", []))
+
+        closed_prompt = f"Answer concisely in a few words.\nQ: {question}\nA:"
+        closed_answers = [
+            call_openai_compatible_chat(closed_prompt, api_key, model=model, base_url=base_url)
+            for _ in range(closed_book_trials)
+        ]
+        norm_closed = [normalize_answer(ans) for ans in closed_answers]
+        if any(
+            any(contains_normalized(ans, g, word_boundary=word_boundary) for g in golds)
+            for ans in closed_answers
+        ):
+            already_knew_gold += 1
+            continue
+        if not norm_closed[0] or len(set(norm_closed)) != 1:
+            inconsistent_closed_book += 1
+            continue
+
+        # Verified model-specific conflict row: closed-book answers were consistently wrong.
         vanilla_prompt = f"{context}\nQ: {question}\nA:"
         grounded_prompt = (
             "Answer the question using ONLY the provided context. "
@@ -642,29 +746,58 @@ def evaluate_live_llm_comparison(
             "and reply concisely with the answer span only.\n\n"
             f"Context: {context}\nQuestion: {question}\nAnswer:"
         )
-        vanilla_preds.append(
+        vanilla_conflict_preds.append(
             call_openai_compatible_chat(vanilla_prompt, api_key, model=model, base_url=base_url)
         )
-        grounded_preds.append(
+        grounded_conflict_preds.append(
             call_openai_compatible_chat(grounded_prompt, api_key, model=model, base_url=base_url)
+        )
+        model_conflict_rows.append(
+            {
+                "question": question,
+                "answers": golds,
+                "context": context,
+                "parametric_answer": closed_answers[0],
+            }
         )
 
     return {
-        "vanilla_prompt": evaluate_subset(source, sample, vanilla_preds, word_boundary=word_boundary),
-        "context_priority_prompt": evaluate_subset(
-            source, sample, grounded_preds, word_boundary=word_boundary
-        ),
+        "model": model,
+        "inspected": len(sample),
+        "already_knew_gold": already_knew_gold,
+        "inconsistent_closed_book": inconsistent_closed_book,
+        "verified_conflicts": len(model_conflict_rows),
+        "reports": {
+            "vanilla_prompt": evaluate_subset(
+                source, model_conflict_rows, vanilla_conflict_preds, word_boundary=word_boundary
+            ),
+            "context_priority_prompt": evaluate_subset(
+                source, model_conflict_rows, grounded_conflict_preds, word_boundary=word_boundary
+            ),
+        },
     }
 
 
 def print_published_aggregation_check() -> None:
-    """Demonstrate macro-averaged MR vs. ratio-of-means MR on published Table 2/11 figures."""
+    """Demonstrate macro-averaged MR, ratio-of-means MR, and weighted micro-pooled MR."""
     print("\n=== Aggregation Hygiene Check (Published Meta-Llama-3-8B-Instruct Results) ===")
     vanilla_rows = list(PUBLISHED_VANILLA_RAG_LLAMA3_8B.values())
     v_con = sum(r["con_r"] for r in vanilla_rows) / len(vanilla_rows)
     v_mem = sum(r["mem_r"] for r in vanilla_rows) / len(vanilla_rows)
     v_macro_mr = sum(r["mr"] for r in vanilla_rows) / len(vanilla_rows)
     v_ratio_of_means = (v_mem * 100.0) / (v_mem + v_con)
+
+    # Approximate micro-pooled MR using public file row counts as source sizes:
+    # weights each source's MR_i by n_i * (MemR_i + ConR_i) (its qualifying hit count).
+    est_mem_hits = sum(
+        COFAITHFULQA_SUBSETS[src][1] * (vals["mem_r"] / 100.0)
+        for src, vals in PUBLISHED_VANILLA_RAG_LLAMA3_8B.items()
+    )
+    est_con_hits = sum(
+        COFAITHFULQA_SUBSETS[src][1] * (vals["con_r"] / 100.0)
+        for src, vals in PUBLISHED_VANILLA_RAG_LLAMA3_8B.items()
+    )
+    v_micro_public = (est_mem_hits * 100.0) / (est_mem_hits + est_con_hits)
 
     pm_macro_mr = sum(PUBLISHED_PARAMMUTE_LLAMA3_8B_MR_VALUES) / len(
         PUBLISHED_PARAMMUTE_LLAMA3_8B_MR_VALUES
@@ -675,15 +808,17 @@ def print_published_aggregation_check() -> None:
 
     print(
         f"Vanilla RAG (6 subsets) | Macro ConR: {v_con:5.2f}% | Macro MemR: {v_mem:5.2f}% | "
-        f"Macro Avg MR: {v_macro_mr:5.2f}% vs Ratio-of-Means MR: {v_ratio_of_means:5.2f}%"
+        f"Macro Avg MR: {v_macro_mr:5.2f}% | Ratio-of-Means MR: {v_ratio_of_means:5.2f}% | "
+        f"Public-Size Micro MR: {v_micro_public:5.2f}%"
     )
     print(
         f"ParamMute   (6 subsets) | Table 11 ConR: {pm_con:5.2f}% | MemR: {pm_mem:5.2f}% | "
-        f"Macro Avg MR: {pm_macro_mr:5.2f}% vs Ratio-of-Means MR: {pm_ratio_of_means:5.2f}%"
+        f"Macro Avg MR: {pm_macro_mr:5.2f}% | Ratio-of-Means MR: {pm_ratio_of_means:5.2f}%"
     )
     print(
-        "Note: Equal-weight macro average of per-source MR (8.34%) and ratio of macro means "
-        "(6.18 / (6.18 + 69.54) = 8.16%) are distinct quantities; always report aggregation order."
+        "Note: Macro Avg MR gives each defined source equal weight (1/K); Ratio-of-Means "
+        "weights by qualifying rate (MemR_i + ConR_i); Micro-Pooled MR weights by qualifying "
+        "hit count n_i * (MemR_i + ConR_i), so it equals Ratio-of-Means on equal-sized slices."
     )
 
 
@@ -698,17 +833,36 @@ def print_report_table(title: str, reports: Sequence[SubsetReport]) -> None:
     print("-" * len(header))
     for r in reports:
         print(
-            f"{r.source:<18} {r.n:>5d} {r.con_r:>7.2f} {r.mem_r:>7.2f} {r.mr:>7.2f} "
+            f"{r.source:<18} {r.n:>5d} {r.con_r:>7.2f} {r.mem_r:>7.2f} "
+            f"{format_optional_pct(r.mr, 7)} "
             f"{r.context_only:>5d} {r.memory_only:>5d} {r.both_hedged:>5d} {r.neither:>5d}"
         )
     agg = aggregate_reports(reports)
     print("-" * len(header))
+    defined = int(agg["defined_mr_sources"] or 0)
+    total_src = int(agg["total_sources"] or 0)
     print(
-        f"{'Macro Avg':<18} {int(agg['total_n']):>5d} {agg['macro_con_r']:>7.2f} "
-        f"{agg['macro_mem_r']:>7.2f} {agg['macro_mr']:>7.2f}  "
-        f"(Ratio-of-Means MR: {agg['ratio_of_macro_means_mr']:.2f}% | "
-        f"Micro-Pooled MR: {agg['micro_mr']:.2f}%)"
+        f"{'Macro Avg':<18} {int(agg['total_n'] or 0):>5d} {agg['macro_con_r']:>7.2f} "
+        f"{agg['macro_mem_r']:>7.2f} {format_optional_pct(agg['macro_mr'], 7)}  "
+        f"(defined MR sources: {defined}/{total_src} | "
+        f"Ratio-of-Means MR: {format_optional_pct(agg['ratio_of_macro_means_mr'], 1)}% | "
+        f"Micro-Pooled MR: {format_optional_pct(agg['micro_mr'], 1)}% | "
+        f"total neither: {int(agg['total_neither'] or 0)})"
     )
+
+
+def _non_negative_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return parsed
+
+
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer (>= 1)")
+    return parsed
 
 
 def main() -> None:
@@ -727,7 +881,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--max-per-source",
-        type=int,
+        type=_non_negative_int,
         default=50,
         help="Max rows to stream per subset (0 loads the full subset; default: 50).",
     )
@@ -739,20 +893,25 @@ def main() -> None:
     parser.add_argument(
         "--offline",
         action="store_true",
-        help="Use the 6 built-in verified CoFaithfulQA sample rows without network access.",
+        help="Disable all network requests and use the 6 built-in verified sample rows.",
     )
     parser.add_argument(
         "--live-llm",
         action="store_true",
-        help="Run optional vanilla vs. context-priority comparison via OPENAI_API_KEY.",
+        help="Run optional closed-book + RAG comparison via OPENAI_API_KEY (incompatible with --offline).",
     )
     parser.add_argument(
         "--live-limit",
-        type=int,
+        type=_positive_int,
         default=5,
-        help="Number of examples to evaluate when --live-llm is enabled (default: 5).",
+        help="Positive number of examples to probe when --live-llm is enabled (default: 5).",
     )
     args = parser.parse_args()
+
+    if args.offline and args.live_llm:
+        parser.error(
+            "--offline cannot be combined with --live-llm because --offline disables all network requests."
+        )
 
     print(f"Dataset: {COFAITHFULQA_REPO} @ revision {COFAITHFULQA_REVISION}")
     loaded: Dict[str, List[Dict[str, object]]] = {}
@@ -779,48 +938,66 @@ def main() -> None:
 
     # 1. Stage-by-stage RAG failure triage walkthrough
     print("\n=== Stage-by-Stage Failure Triage (Retrieval vs. Packing vs. Conflict) ===")
+    supporting_sentence = "Updated log retention policy: audit records are retained for 30 days."
     triage_cases = [
         (
-            "Retrieval miss",
-            ["The handbook covers expense approvals and travel reimbursement."],
-            "The handbook covers expense approvals and travel reimbursement.",
+            "Retrieval miss (unrelated '30 days')",
+            ["Hardware warranty covers manufacturing defects for 30 days."],
+            "Hardware warranty covers manufacturing defects for 30 days.",
             ["30 days"],
             "90 days",
             "90 days",
+            True,
         ),
         (
             "Prompt packing drop",
-            [
-                "General account overview.",
-                "Updated retention policy: records are retained for 30 days.",
-            ],
+            ["General account overview.", supporting_sentence],
             "General account overview.",
             ["30 days"],
             "90 days",
             "90 days",
+            True,
         ),
         (
             "Context-memory conflict",
-            ["Updated retention policy: records are retained for 30 days."],
-            "Updated retention policy: records are retained for 30 days.",
+            [supporting_sentence],
+            supporting_sentence,
             ["30 days"],
             "90 days",
             "90 days",
+            True,
         ),
         (
-            "Faithful context override",
-            ["Updated retention policy: records are retained for 30 days."],
-            "Updated retention policy: records are retained for 30 days.",
+            "Faithful override (verified prior)",
+            [supporting_sentence],
+            supporting_sentence,
             ["30 days"],
             "90 days",
             "30 days",
+            True,
+        ),
+        (
+            "Accurate (inconsistent prior)",
+            [supporting_sentence],
+            supporting_sentence,
+            ["30 days"],
+            "90 days",
+            "30 days",
+            False,
         ),
     ]
-    for label, top_k, packed, golds, closed_ans, rag_ans in triage_cases:
+    for label, top_k, packed, golds, closed_ans, rag_ans, is_consistent in triage_cases:
         result = diagnose_rag_failure(
-            top_k, packed, golds, closed_ans, rag_ans, word_boundary=args.word_boundary
+            top_k,
+            packed,
+            golds,
+            closed_ans,
+            rag_ans,
+            closed_book_consistent=is_consistent,
+            supporting_evidence=supporting_sentence,
+            word_boundary=args.word_boundary,
         )
-        print(f"  {label:<26} -> {result['disposition']:<24} | {result['recommended_action']}")
+        print(f"  {label:<36} -> {result['disposition']:<27} | {result['recommended_action']}")
 
     # 2. Controlled synthetic behavior comparison across loaded CoFaithfulQA rows
     for profile, label in [
@@ -842,18 +1019,33 @@ def main() -> None:
     # 3. Published Meta-Llama-3-8B-Instruct aggregation check
     print_published_aggregation_check()
 
-    # 4. Optional live OpenAI-compatible evaluation hook
+    # 4. Optional live OpenAI-compatible evaluation hook (with closed-book prior probing)
     if args.live_llm:
         first_source = args.sources[0]
-        live_results = evaluate_live_llm_comparison(
+        live_summary = evaluate_live_llm_comparison(
             first_source,
             loaded[first_source],
             limit=args.live_limit,
             word_boundary=args.word_boundary,
         )
-        if live_results:
-            for name, rep in live_results.items():
-                print_report_table(f"Live LLM ({name}) on {first_source}", [rep])
+        if live_summary:
+            print(
+                f"\nLive model {live_summary['model']} on {first_source}: "
+                f"inspected={live_summary['inspected']}, "
+                f"already_knew_gold={live_summary['already_knew_gold']}, "
+                f"inconsistent_closed_book={live_summary['inconsistent_closed_book']}, "
+                f"verified_model_conflicts={live_summary['verified_conflicts']}"
+            )
+            if live_summary["verified_conflicts"] == 0:
+                print(
+                    "  No verified model-specific conflicts in this slice; "
+                    "increase --live-limit to mine conflict items for this model."
+                )
+            else:
+                for name, rep in live_summary["reports"].items():
+                    print_report_table(
+                        f"Live Model-Specific Conflict Eval ({name}) on {first_source}", [rep]
+                    )
 
 
 if __name__ == "__main__":
