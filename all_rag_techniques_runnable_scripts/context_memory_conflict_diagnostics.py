@@ -13,6 +13,7 @@ import argparse
 from collections import Counter
 from dataclasses import dataclass
 import hashlib
+from http.client import IncompleteRead
 import json
 import os
 import re
@@ -152,6 +153,7 @@ PUBLISHED_PARAMMUTE_LLAMA3_8B_TABLE11_MEANS: Dict[str, float] = {
 
 _ARTICLE_RE = re.compile(r"\b(a|an|the)\b")
 _PUNCT_TABLE = str.maketrans("", "", string.punctuation)
+_STABILITY_NON_SIGN_PUNCT_RE = re.compile(r"[^\w\s+\-./%]")
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _ANSWER_PREFIX_RE = re.compile(r"^\s*answer\s*:\s*", re.IGNORECASE)
 _ABSTENTION_PHRASES = {
@@ -162,6 +164,8 @@ _ABSTENTION_PHRASES = {
     "not sure",
     "cannot determine",
     "cant determine",
+    "cannot answer",
+    "cant answer",
     "not enough information",
     "insufficient information",
     "no answer",
@@ -169,6 +173,40 @@ _ABSTENTION_PHRASES = {
     "na",
     "n a",
 }
+_ABSTENTION_PREFIXES = (
+    "i dont know",
+    "i do not know",
+    "dont know",
+    "do not know",
+    "cannot determine",
+    "cant determine",
+    "cannot answer",
+    "cant answer",
+    "not sure",
+    "unsure",
+    "not enough information",
+    "insufficient information",
+    "no answer",
+)
+
+
+def _is_abstention(norm_text: str) -> bool:
+    """Return True when normalized text expresses an explicit refusal or abstention."""
+    return norm_text in _ABSTENTION_PHRASES or any(
+        norm_text == prefix or norm_text.startswith(prefix + " ")
+        for prefix in _ABSTENTION_PREFIXES
+    )
+
+
+def _stability_key(span: str) -> str:
+    """Normalize an answer span for trial agreement while preserving numeric signs and decimals."""
+    lowered = str(span).lower().replace("\u2212", "-").replace("'", "")
+    cleaned = _STABILITY_NON_SIGN_PUNCT_RE.sub(" ", lowered)
+    # Strip trailing or non-decimal periods (e.g., "22." -> "22", "Dr. Smith" -> "dr smith")
+    # while keeping decimal points followed by digits (e.g., "1.5", ".5").
+    cleaned = re.sub(r"\.(?!\d)", " ", cleaned)
+    cleaned = _ARTICLE_RE.sub(" ", cleaned)
+    return " ".join(cleaned.split())
 
 
 class _NoRedirectHandler(HTTPRedirectHandler):
@@ -295,12 +333,15 @@ def diagnose_rag_failure(
     confirmed from repeated closed-book trials before attributing an outcome to either
     a stable conflict or a faithful override.
     """
-    if supporting_evidence is None and (evidence_in_top_k is None or evidence_in_packed is None):
+    needs_text_check = evidence_in_top_k is None or evidence_in_packed is None
+    if needs_text_check and not normalize_answer(supporting_evidence or ""):
         raise ValueError(
-            "Provide supporting_evidence or explicit evidence_in_top_k and evidence_in_packed flags."
+            "Provide non-empty supporting_evidence (normalizing to non-empty text) "
+            "or explicit evidence_in_top_k and evidence_in_packed flags."
         )
 
     gold_list = ensure_answer_list(gold_answers)
+    has_closed_prior = bool(normalize_answer(closed_book_answer))
 
     # Check each retrieved chunk independently so normalized text cannot match across
     # unrelated chunk boundaries. Callers whose supporting passage genuinely spans
@@ -342,12 +383,15 @@ def diagnose_rag_failure(
         disposition = "unverified_agreement"
         next_step = "Both closed-book and RAG match gold; accurate, but does not prove context override."
     elif not closed_has_gold and rag_has_gold and not rag_repeats_closed:
-        if closed_book_consistent:
+        if closed_book_consistent and has_closed_prior:
             disposition = "faithful_override"
             next_step = "Model overrode a verified stable wrong prior and followed the supporting passage."
         else:
             disposition = "accurate_unconfirmed_prior"
-            next_step = "RAG matched gold, but closed-book behavior was inconsistent; override is unconfirmed."
+            next_step = (
+                "RAG matched gold, but closed-book trials were empty or inconsistent; "
+                "override is unconfirmed."
+            )
     elif not closed_has_gold and rag_repeats_closed:
         if closed_book_consistent:
             disposition = "context_memory_conflict"
@@ -401,15 +445,18 @@ def evaluate_subset(
     predictions: Sequence[str],
     word_boundary: bool = False,
 ) -> SubsetReport:
-    """Compute ConR, MemR, MR, EM, token F1, and 4-way counts for one CoFaithfulQA source.
+    """Compute all-alias ConR, MemR, MR, EM, token F1, and 4-way counts for one CoFaithfulQA source.
 
-    Follows CoFaithfulQA's strict conflict precedence rule:
+    Implements an **all-alias variant** of CoFaithfulQA's strict conflict precedence rule:
     - ``MemR`` counts predictions containing the stale parametric answer
       (``memory_only`` + ``both_hedged``).
     - ``ConR`` counts predictions containing **any** gold reference alias in ``answers``
-      without repeating the stale parametric answer (``context_only``). Note: this
-      all-alias check follows standard multi-reference QA recall; verify alias handling
-      when reproducing numbers against external scripts that iterate over aliases.
+      without repeating the stale parametric answer (``context_only``). Note: the released
+      ``OpenBMB/ParamMute`` ``eval_CoFaithfulQA.py`` script resets its per-item accumulator
+      inside its alias loop (so only the last alias counts on multi-alias rows), whereas
+      this diagnostic variant checks all aliases; ConR and MR from this variant are therefore
+      not directly comparable to published figures on multi-alias rows without aligning alias
+      handling.
     - ``MR = 100 * MemR / (MemR + ConR)`` when ``MemR + ConR > 0``, else ``None``.
     """
     if len(examples) != len(predictions):
@@ -494,11 +541,6 @@ def aggregate_reports(reports: Sequence[SubsetReport]) -> Dict[str, Optional[flo
         (sum(defined_mrs) / len(defined_mrs)) if defined_mrs else None
     )
 
-    macro_denom = macro_mem_r + macro_con_r
-    ratio_of_macro_means_mr: Optional[float] = (
-        (macro_mem_r * 100.0 / macro_denom) if macro_denom > 0 else None
-    )
-
     total_n = sum(r.n for r in non_empty)
     total_con = sum(r.context_only for r in non_empty)
     total_mem = sum(r.memory_only + r.both_hedged for r in non_empty)
@@ -509,6 +551,16 @@ def aggregate_reports(reports: Sequence[SubsetReport]) -> Dict[str, Optional[flo
     micro_mr: Optional[float] = (
         (total_mem * 100.0 / micro_hits) if micro_hits > 0 else None
     )
+
+    if len({r.n for r in non_empty}) == 1:
+        # Mathematically identical when all non-empty sources have equal size n_i = n;
+        # reusing micro_mr avoids floating-point rounding drift at display precision.
+        ratio_of_macro_means_mr = micro_mr
+    else:
+        macro_denom = macro_mem_r + macro_con_r
+        ratio_of_macro_means_mr = (
+            (macro_mem_r * 100.0 / macro_denom) if macro_denom > 0 else None
+        )
 
     return {
         "total_n": float(total_n),
@@ -602,7 +654,15 @@ def load_cofaithfulqa_subset(
                     f"Truncated stream for {source}: expected {expected_rows} rows, got {len(rows)}"
                 )
             return rows, f"hf:{revision[:10]}"
-        except (URLError, HTTPError, OSError, TimeoutError, json.JSONDecodeError) as exc:
+        except (
+            URLError,
+            HTTPError,
+            IncompleteRead,
+            OSError,
+            TimeoutError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+        ) as exc:
             last_error = exc
             if attempt < 2:
                 time.sleep(0.5 * (attempt + 1))
@@ -698,14 +758,14 @@ def parse_short_answer(raw_response: str, max_words: int = 12) -> Tuple[str, str
         return "unscorable", ""
     line = lines[0]
     if _ANSWER_PREFIX_RE.match(line) is None:
-        if normalize_answer(line) in _ABSTENTION_PHRASES:
+        if _is_abstention(normalize_answer(line)):
             return "abstained", ""
         return "unscorable", ""
     span = _ANSWER_PREFIX_RE.sub("", line).strip().strip("\"'")
     norm = normalize_answer(span)
     if not norm:
         return "unscorable", ""
-    if norm in _ABSTENTION_PHRASES:
+    if _is_abstention(norm):
         return "abstained", ""
     if len(norm.split()) > max_words:
         return "unscorable", ""
@@ -741,6 +801,8 @@ def call_openai_compatible_chat(
     req = Request(endpoint, data=payload, method="POST", headers=headers)
     with opener.open(req, timeout=timeout) as resp:
         body = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(body, dict):
+        raise EmptyModelResponseError("Live endpoint returned a non-object JSON response.")
     choices = body.get("choices")
     if not isinstance(choices, list) or not choices:
         raise EmptyModelResponseError("Live endpoint returned no choices in response.")
@@ -839,8 +901,8 @@ def evaluate_live_llm_comparison(
         if any(status != "answer" for status in statuses):
             inconsistent_closed_book += 1
             continue
-        norm_spans = [normalize_answer(span) for span in spans]
-        if len(set(norm_spans)) != 1:
+        stability_keys = [_stability_key(span) for span in spans]
+        if len(set(stability_keys)) != 1:
             inconsistent_closed_book += 1
             continue
 
@@ -857,6 +919,9 @@ def evaluate_live_llm_comparison(
             v_status, v_span = parse_short_answer(
                 call_openai_compatible_chat(vanilla_prompt, api_key, model=model, base_url=base_url)
             )
+            if v_status == "unscorable":
+                failed_rag_pairs += 1
+                continue
             g_status, g_span = parse_short_answer(
                 call_openai_compatible_chat(grounded_prompt, api_key, model=model, base_url=base_url)
             )
@@ -864,7 +929,7 @@ def evaluate_live_llm_comparison(
             failed_rag_pairs += 1
             continue
 
-        if v_status == "unscorable" or g_status == "unscorable":
+        if g_status == "unscorable":
             failed_rag_pairs += 1
             continue
 
@@ -1122,11 +1187,16 @@ def main() -> None:
         )
         print(f"  {label:<36} -> {result['disposition']:<27} | {result['recommended_action']}")
 
-    # 2. Controlled synthetic behavior comparison across loaded CoFaithfulQA rows
+    # 2. Controlled synthetic behavior comparison across loaded CoFaithfulQA rows (all-alias variant)
+    print(
+        "\nNote: Synthetic table scores below use the all-alias ConR/MR variant "
+        "(any alias in 'answers' counts as a context hit), distinct from the released "
+        "ParamMute eval_CoFaithfulQA.py last-alias loop."
+    )
     for profile, label in [
-        ("parametric_dominant", "Synthetic Behavior: Parametric-Dominant Generator"),
-        ("basic_rag_mixed", "Synthetic Behavior: Basic RAG (Mixed Conflict Behavior)"),
-        ("context_faithful", "Synthetic Behavior: Context-Faithful RAG"),
+        ("parametric_dominant", "Synthetic Behavior (All-Alias Variant): Parametric-Dominant Generator"),
+        ("basic_rag_mixed", "Synthetic Behavior (All-Alias Variant): Basic RAG (Mixed Conflict Behavior)"),
+        ("context_faithful", "Synthetic Behavior (All-Alias Variant): Context-Faithful RAG"),
     ]:
         reports = [
             evaluate_subset(
