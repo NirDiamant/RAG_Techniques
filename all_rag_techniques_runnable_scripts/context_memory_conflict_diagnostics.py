@@ -696,7 +696,12 @@ def parse_short_answer(raw_response: str, max_words: int = 12) -> Tuple[str, str
     lines = [line.strip() for line in raw_response.splitlines() if line.strip()]
     if len(lines) != 1:
         return "unscorable", ""
-    span = _ANSWER_PREFIX_RE.sub("", lines[0]).strip().strip("\"'")
+    line = lines[0]
+    if _ANSWER_PREFIX_RE.match(line) is None:
+        if normalize_answer(line) in _ABSTENTION_PHRASES:
+            return "abstained", ""
+        return "unscorable", ""
+    span = _ANSWER_PREFIX_RE.sub("", line).strip().strip("\"'")
     norm = normalize_answer(span)
     if not norm:
         return "unscorable", ""
