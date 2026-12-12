@@ -160,12 +160,22 @@ _ABSTENTION_PHRASES = {
     "unknown",
     "i dont know",
     "i do not know",
+    "i dont know answer",
+    "i do not know answer",
     "unsure",
+    "i am unsure",
+    "im unsure",
     "not sure",
+    "i am not sure",
+    "im not sure",
     "cannot determine",
     "cant determine",
+    "i cannot determine",
+    "i cant determine",
     "cannot answer",
     "cant answer",
+    "i cannot answer",
+    "i cant answer",
     "not enough information",
     "insufficient information",
     "no answer",
@@ -173,29 +183,11 @@ _ABSTENTION_PHRASES = {
     "na",
     "n a",
 }
-_ABSTENTION_PREFIXES = (
-    "i dont know",
-    "i do not know",
-    "dont know",
-    "do not know",
-    "cannot determine",
-    "cant determine",
-    "cannot answer",
-    "cant answer",
-    "not sure",
-    "unsure",
-    "not enough information",
-    "insufficient information",
-    "no answer",
-)
 
 
 def _is_abstention(norm_text: str) -> bool:
-    """Return True when normalized text expresses an explicit refusal or abstention."""
-    return norm_text in _ABSTENTION_PHRASES or any(
-        norm_text == prefix or norm_text.startswith(prefix + " ")
-        for prefix in _ABSTENTION_PREFIXES
-    )
+    """Return True when normalized text exactly matches a canonical refusal/abstention phrase."""
+    return norm_text in _ABSTENTION_PHRASES
 
 
 def _stability_key(span: str) -> str:
@@ -341,7 +333,8 @@ def diagnose_rag_failure(
         )
 
     gold_list = ensure_answer_list(gold_answers)
-    has_closed_prior = bool(normalize_answer(closed_book_answer))
+    norm_closed = normalize_answer(closed_book_answer)
+    has_closed_prior = bool(norm_closed) and not _is_abstention(norm_closed)
 
     # Check each retrieved chunk independently so normalized text cannot match across
     # unrelated chunk boundaries. Callers whose supporting passage genuinely spans
@@ -389,10 +382,10 @@ def diagnose_rag_failure(
         else:
             disposition = "accurate_unconfirmed_prior"
             next_step = (
-                "RAG matched gold, but closed-book trials were empty or inconsistent; "
+                "RAG matched gold, but closed-book trials were empty, abstained, or inconsistent; "
                 "override is unconfirmed."
             )
-    elif not closed_has_gold and rag_repeats_closed:
+    elif not closed_has_gold and rag_repeats_closed and has_closed_prior:
         if closed_book_consistent:
             disposition = "context_memory_conflict"
             next_step = "Supporting evidence was packed, yet RAG repeated the verified stable wrong prior."
@@ -591,8 +584,12 @@ def audit_gold_prior_overlap(
         param_ans = str(row.get("parametric_answer", ""))
         if any(contains_normalized(context, g, word_boundary=word_boundary) for g in golds):
             in_context += 1
-        if golds and contains_normalized(golds[0], param_ans, word_boundary=word_boundary):
-            overlaps.append((idx, golds[0], param_ans))
+        overlapping_gold = next(
+            (g for g in golds if contains_normalized(g, param_ans, word_boundary=word_boundary)),
+            None,
+        )
+        if overlapping_gold is not None:
+            overlaps.append((idx, overlapping_gold, param_ans))
     return {
         "n": n,
         "gold_in_context": in_context,
@@ -761,7 +758,7 @@ def parse_short_answer(raw_response: str, max_words: int = 12) -> Tuple[str, str
         if _is_abstention(normalize_answer(line)):
             return "abstained", ""
         return "unscorable", ""
-    span = _ANSWER_PREFIX_RE.sub("", line).strip().strip("\"'")
+    span = _ANSWER_PREFIX_RE.sub("", line).strip().strip("\"'").replace("\u2212", "-")
     norm = normalize_answer(span)
     if not norm:
         return "unscorable", ""
