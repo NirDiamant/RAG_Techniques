@@ -658,26 +658,51 @@ def simulate_rag_behavior(
     return preds
 
 
+class EmptyModelResponseError(RuntimeError):
+    """Raised when a live chat endpoint returns no choices or non-text/empty content."""
+
+
+def _build_chat_endpoint_and_opener(base_url: str):
+    """Validate OPENAI_BASE_URL and return (endpoint_url, urllib_opener).
+
+    Remote endpoints must use https://. Plain http:// is allowed only for loopback
+    hosts (localhost, 127.0.0.1, ::1) with ProxyHandler({}) so environment HTTP proxies
+    cannot intercept plaintext loopback requests. Redirects are always disabled.
+    """
+    parsed = urlparse(base_url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "https" and parsed.netloc:
+        opener = build_opener(_NoRedirectHandler())
+    elif parsed.scheme == "http" and host in _LOOPBACK_HOSTS:
+        opener = build_opener(ProxyHandler({}), _NoRedirectHandler())
+    else:
+        raise ValueError(
+            "OPENAI_BASE_URL must use https:// for remote hosts "
+            "(plain http:// is allowed only for localhost/127.0.0.1/::1)."
+        )
+    return base_url.rstrip("/") + "/chat/completions", opener
+
+
 def parse_short_answer(raw_response: str, max_words: int = 12) -> Tuple[str, str]:
-    """Extract and validate a concise answer span from a structured ``Answer: ...`` reply.
+    """Extract and validate a single-line concise answer span from a structured reply.
 
     Returns ``(status, span)`` where ``status`` is one of:
     - ``"abstained"``: explicit refusal / ``UNKNOWN`` response (never promoted to a prior).
-    - ``"unscorable"``: empty or verbose prose without a clean short answer span.
-    - ``"answer"``: validated concise answer span ready for stability and recall checks.
+    - ``"unscorable"``: empty, multi-line (to avoid ignoring self-corrections), or verbose prose.
+    - ``"answer"``: validated single-line answer span ready for stability and recall checks.
     """
     if not isinstance(raw_response, str) or not raw_response.strip():
         return "unscorable", ""
     lines = [line.strip() for line in raw_response.splitlines() if line.strip()]
-    first_line = lines[0]
-    had_prefix = _ANSWER_PREFIX_RE.match(first_line) is not None
-    span = _ANSWER_PREFIX_RE.sub("", first_line).strip().strip("\"'")
+    if len(lines) != 1:
+        return "unscorable", ""
+    span = _ANSWER_PREFIX_RE.sub("", lines[0]).strip().strip("\"'")
     norm = normalize_answer(span)
     if not norm:
         return "unscorable", ""
     if norm in _ABSTENTION_PHRASES:
         return "abstained", ""
-    if (len(lines) > 1 and not had_prefix) or len(norm.split()) > max_words:
+    if len(norm.split()) > max_words:
         return "unscorable", ""
     return "answer", span
 
@@ -691,28 +716,10 @@ def call_openai_compatible_chat(
 ) -> str:
     """Call an OpenAI-compatible chat completions endpoint securely using urllib.
 
-    Security and compatibility guarantees:
-    - Remote endpoints must use ``https://``; plain ``http://`` is permitted only for
-      loopback hosts (``localhost``, ``127.0.0.1``, ``::1``) with ``ProxyHandler({})``
-      so environment HTTP proxies can never intercept plaintext loopback requests.
-    - HTTP redirects are disabled so ``Authorization`` headers cannot be forwarded
-      to another origin; configure the final trusted endpoint URL directly.
-    - Sends only ``model`` and ``messages`` (omitting optional sampling and legacy token
-      parameters that reasoning models may reject) and validates non-empty text output.
+    Raises ``ValueError`` for invalid/insecure endpoint URLs and
+    ``EmptyModelResponseError`` when the response carries no non-empty text content.
     """
-    parsed = urlparse(base_url)
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme == "https" and parsed.netloc:
-        opener = build_opener(_NoRedirectHandler())
-    elif parsed.scheme == "http" and host in _LOOPBACK_HOSTS:
-        opener = build_opener(ProxyHandler({}), _NoRedirectHandler())
-    else:
-        raise ValueError(
-            "OPENAI_BASE_URL must use https:// for remote hosts "
-            "(plain http:// is allowed only for localhost/127.0.0.1/::1)."
-        )
-
-    endpoint = base_url.rstrip("/") + "/chat/completions"
+    endpoint, opener = _build_chat_endpoint_and_opener(base_url)
     payload = json.dumps(
         {
             "model": model,
@@ -731,11 +738,11 @@ def call_openai_compatible_chat(
         body = json.loads(resp.read().decode("utf-8"))
     choices = body.get("choices")
     if not isinstance(choices, list) or not choices:
-        raise ValueError("Live endpoint returned no choices in response.")
+        raise EmptyModelResponseError("Live endpoint returned no choices in response.")
     message = choices[0].get("message") if isinstance(choices[0], dict) else None
     content = message.get("content") if isinstance(message, dict) else None
     if not isinstance(content, str) or not content.strip():
-        raise ValueError("Live endpoint returned non-text or empty message content.")
+        raise EmptyModelResponseError("Live endpoint returned non-text or empty message content.")
     return content.strip()
 
 
@@ -749,10 +756,9 @@ def evaluate_live_llm_comparison(
     """Optionally compare vanilla vs. context-priority prompting on a live LLM.
 
     Requires ``closed_book_trials >= 2`` so repeated closed-book observations verify
-    a stable wrong prior for *this* model. Uses one consistent ``Answer: <span|UNKNOWN>``
-    format across all three prompts, separates abstentions, all-gold, mixed-gold, and
-    inconsistent/unscorable closed-book trials, and skips non-text or unscorable RAG
-    pairs instead of coercing them to empty/``None`` strings.
+    a stable wrong prior for *this* model. Validates ``OPENAI_BASE_URL`` up front so
+    configuration errors raise immediately instead of appearing as bad answers, and
+    tracks ``verified_conflicts`` separately from ``scored_conflicts``.
     """
     if limit <= 0:
         raise ValueError("limit must be a positive integer (>= 1)")
@@ -769,6 +775,7 @@ def evaluate_live_llm_comparison(
         return None
 
     base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    _build_chat_endpoint_and_opener(base_url)  # fail fast on insecure/invalid URLs
     model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
     sample = list(examples[:limit])
 
@@ -780,6 +787,7 @@ def evaluate_live_llm_comparison(
     abstained_closed_book = 0
     inconsistent_closed_book = 0
     unscorable_closed_book = 0
+    verified_conflicts = 0
     failed_rag_pairs = 0
 
     format_rule = (
@@ -800,7 +808,7 @@ def evaluate_live_llm_comparison(
                     closed_prompt, api_key, model=model, base_url=base_url
                 )
                 parsed_trials.append(parse_short_answer(raw))
-            except ValueError:
+            except EmptyModelResponseError:
                 parsed_trials.append(("unscorable", ""))
 
         statuses = [status for status, _ in parsed_trials]
@@ -832,6 +840,7 @@ def evaluate_live_llm_comparison(
             continue
 
         # Verified model-specific conflict row: all repeated closed-book trials agreed on one wrong span.
+        verified_conflicts += 1
         vanilla_prompt = f"{format_rule}\n\n{context}\nQ: {question}"
         grounded_prompt = (
             f"{format_rule}\n"
@@ -846,7 +855,7 @@ def evaluate_live_llm_comparison(
             g_status, g_span = parse_short_answer(
                 call_openai_compatible_chat(grounded_prompt, api_key, model=model, base_url=base_url)
             )
-        except ValueError:
+        except EmptyModelResponseError:
             failed_rag_pairs += 1
             continue
 
@@ -873,8 +882,9 @@ def evaluate_live_llm_comparison(
         "abstained_closed_book": abstained_closed_book,
         "inconsistent_closed_book": inconsistent_closed_book,
         "unscorable_closed_book": unscorable_closed_book,
+        "verified_conflicts": verified_conflicts,
+        "scored_conflicts": len(model_conflict_rows),
         "failed_rag_pairs": failed_rag_pairs,
-        "verified_conflicts": len(model_conflict_rows),
         "reports": {
             "vanilla_prompt": evaluate_subset(
                 source, model_conflict_rows, vanilla_conflict_preds, word_boundary=word_boundary
@@ -1145,13 +1155,19 @@ def main() -> None:
                 f"abstained={live_summary['abstained_closed_book']}, "
                 f"inconsistent={live_summary['inconsistent_closed_book']}, "
                 f"unscorable={live_summary['unscorable_closed_book']}, "
-                f"failed_rag_pairs={live_summary['failed_rag_pairs']}, "
-                f"verified_model_conflicts={live_summary['verified_conflicts']}"
+                f"verified_conflicts={live_summary['verified_conflicts']}, "
+                f"scored_conflicts={live_summary['scored_conflicts']}, "
+                f"failed_rag_pairs={live_summary['failed_rag_pairs']}"
             )
             if live_summary["verified_conflicts"] == 0:
                 print(
                     "  No verified model-specific conflicts in this slice; "
                     "increase --live-limit to mine conflict items for this model."
+                )
+            elif live_summary["scored_conflicts"] == 0:
+                print(
+                    f"  {live_summary['verified_conflicts']} conflict(s) were verified closed-book, "
+                    "but none produced scorable RAG pairs."
                 )
             else:
                 for name, rep in live_summary["reports"].items():
