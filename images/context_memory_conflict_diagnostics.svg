@@ -37,7 +37,7 @@
   <!-- Column 1: Inputs -->
   <rect class="box-input" x="20" y="55" width="190" height="68"/>
   <text class="title" x="115" y="83" text-anchor="middle">Question + Context</text>
-  <text class="sub" x="115" y="103" text-anchor="middle">retrieved top-k &amp; gold span</text>
+  <text class="sub" x="115" y="103" text-anchor="middle">top-k chunks &amp; evidence</text>
 
   <rect class="box-input" x="20" y="160" width="190" height="68"/>
   <text class="title" x="115" y="188" text-anchor="middle">Closed-Book Prior</text>
@@ -50,7 +50,7 @@
   <!-- Column 2: Triage Gates -->
   <rect class="box-gate" x="260" y="55" width="175" height="68"/>
   <text class="title" x="347" y="83" text-anchor="middle">Gate 1: Retrieval</text>
-  <text class="sub" x="347" y="103" text-anchor="middle">gold span in top-k?</text>
+  <text class="sub" x="347" y="103" text-anchor="middle">evidence chunk in top-k?</text>
 
   <rect class="box-miss" x="260" y="165" width="175" height="58"/>
   <text class="title" x="347" y="190" text-anchor="middle">Retrieval Miss</text>
@@ -58,7 +58,7 @@
 
   <rect class="box-gate" x="475" y="55" width="175" height="68"/>
   <text class="title" x="562" y="83" text-anchor="middle">Gate 2: Packing</text>
-  <text class="sub" x="562" y="103" text-anchor="middle">span in final prompt?</text>
+  <text class="sub" x="562" y="103" text-anchor="middle">evidence in final prompt?</text>
 
   <rect class="box-miss" x="475" y="165" width="175" height="58"/>
   <text class="title" x="562" y="190" text-anchor="middle">Packing Drop</text>

@@ -21,7 +21,7 @@ import time
 from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
 
 COFAITHFULQA_REPO = "chengpingan/CoFaithfulQA"
@@ -153,6 +153,22 @@ PUBLISHED_PARAMMUTE_LLAMA3_8B_TABLE11_MEANS: Dict[str, float] = {
 _ARTICLE_RE = re.compile(r"\b(a|an|the)\b")
 _PUNCT_TABLE = str.maketrans("", "", string.punctuation)
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_ANSWER_PREFIX_RE = re.compile(r"^\s*answer\s*:\s*", re.IGNORECASE)
+_ABSTENTION_PHRASES = {
+    "unknown",
+    "i dont know",
+    "i do not know",
+    "unsure",
+    "not sure",
+    "cannot determine",
+    "cant determine",
+    "not enough information",
+    "insufficient information",
+    "no answer",
+    "none",
+    "na",
+    "n a",
+}
 
 
 class _NoRedirectHandler(HTTPRedirectHandler):
@@ -285,12 +301,17 @@ def diagnose_rag_failure(
         )
 
     gold_list = ensure_answer_list(gold_answers)
-    top_k_text = "\n".join(retrieved_top_k)
 
+    # Check each retrieved chunk independently so normalized text cannot match across
+    # unrelated chunk boundaries. Callers whose supporting passage genuinely spans
+    # adjacent chunks can pass explicit evidence_in_top_k using chunk IDs/offsets.
     in_top_k = (
         evidence_in_top_k
         if evidence_in_top_k is not None
-        else contains_normalized(top_k_text, supporting_evidence or "", word_boundary=word_boundary)
+        else any(
+            contains_normalized(chunk, supporting_evidence or "", word_boundary=word_boundary)
+            for chunk in retrieved_top_k
+        )
     )
     in_packed = (
         evidence_in_packed
@@ -385,8 +406,10 @@ def evaluate_subset(
     Follows CoFaithfulQA's strict conflict precedence rule:
     - ``MemR`` counts predictions containing the stale parametric answer
       (``memory_only`` + ``both_hedged``).
-    - ``ConR`` counts predictions containing a gold answer without repeating the
-      stale parametric answer (``context_only``).
+    - ``ConR`` counts predictions containing **any** gold reference alias in ``answers``
+      without repeating the stale parametric answer (``context_only``). Note: this
+      all-alias check follows standard multi-reference QA recall; verify alias handling
+      when reproducing numbers against external scripts that iterate over aliases.
     - ``MR = 100 * MemR / (MemR + ConR)`` when ``MemR + ConR > 0``, else ``None``.
     """
     if len(examples) != len(predictions):
@@ -548,7 +571,8 @@ def load_cofaithfulqa_subset(
         rows = OFFLINE_SAMPLE_ROWS[source]
         return (list(rows[:max_rows]) if max_rows > 0 else list(rows)), "offline_sample"
 
-    filename, _ = COFAITHFULQA_SUBSETS[source]
+    filename, expected_full_count = COFAITHFULQA_SUBSETS[source]
+    expected_rows = expected_full_count if max_rows == 0 else min(max_rows, expected_full_count)
     url = (
         f"https://huggingface.co/datasets/{COFAITHFULQA_REPO}"
         f"/resolve/{revision}/{filename}"
@@ -573,6 +597,10 @@ def load_cofaithfulqa_subset(
                     rows.append(json.loads(line))
                     if max_rows > 0 and len(rows) >= max_rows:
                         break
+            if len(rows) < expected_rows:
+                raise OSError(
+                    f"Truncated stream for {source}: expected {expected_rows} rows, got {len(rows)}"
+                )
             return rows, f"hf:{revision[:10]}"
         except (URLError, HTTPError, OSError, TimeoutError, json.JSONDecodeError) as exc:
             last_error = exc
@@ -630,6 +658,30 @@ def simulate_rag_behavior(
     return preds
 
 
+def parse_short_answer(raw_response: str, max_words: int = 12) -> Tuple[str, str]:
+    """Extract and validate a concise answer span from a structured ``Answer: ...`` reply.
+
+    Returns ``(status, span)`` where ``status`` is one of:
+    - ``"abstained"``: explicit refusal / ``UNKNOWN`` response (never promoted to a prior).
+    - ``"unscorable"``: empty or verbose prose without a clean short answer span.
+    - ``"answer"``: validated concise answer span ready for stability and recall checks.
+    """
+    if not isinstance(raw_response, str) or not raw_response.strip():
+        return "unscorable", ""
+    lines = [line.strip() for line in raw_response.splitlines() if line.strip()]
+    first_line = lines[0]
+    had_prefix = _ANSWER_PREFIX_RE.match(first_line) is not None
+    span = _ANSWER_PREFIX_RE.sub("", first_line).strip().strip("\"'")
+    norm = normalize_answer(span)
+    if not norm:
+        return "unscorable", ""
+    if norm in _ABSTENTION_PHRASES:
+        return "abstained", ""
+    if (len(lines) > 1 and not had_prefix) or len(norm.split()) > max_words:
+        return "unscorable", ""
+    return "answer", span
+
+
 def call_openai_compatible_chat(
     prompt: str,
     api_key: Optional[str],
@@ -641,18 +693,19 @@ def call_openai_compatible_chat(
 
     Security and compatibility guarantees:
     - Remote endpoints must use ``https://``; plain ``http://`` is permitted only for
-      loopback hosts (``localhost``, ``127.0.0.1``, ``::1``).
+      loopback hosts (``localhost``, ``127.0.0.1``, ``::1``) with ``ProxyHandler({})``
+      so environment HTTP proxies can never intercept plaintext loopback requests.
     - HTTP redirects are disabled so ``Authorization`` headers cannot be forwarded
       to another origin; configure the final trusted endpoint URL directly.
-    - Sends only ``model`` and ``messages`` (omitting optional ``temperature`` and
-      legacy ``max_tokens`` so reasoning models do not reject the request).
+    - Sends only ``model`` and ``messages`` (omitting optional sampling and legacy token
+      parameters that reasoning models may reject) and validates non-empty text output.
     """
     parsed = urlparse(base_url)
     host = (parsed.hostname or "").lower()
     if parsed.scheme == "https" and parsed.netloc:
-        pass
+        opener = build_opener(_NoRedirectHandler())
     elif parsed.scheme == "http" and host in _LOOPBACK_HOSTS:
-        pass
+        opener = build_opener(ProxyHandler({}), _NoRedirectHandler())
     else:
         raise ValueError(
             "OPENAI_BASE_URL must use https:// for remote hosts "
@@ -674,11 +727,16 @@ def call_openai_compatible_chat(
         headers["Authorization"] = f"Bearer {api_key}"
 
     req = Request(endpoint, data=payload, method="POST", headers=headers)
-    opener = build_opener(_NoRedirectHandler())
     with opener.open(req, timeout=timeout) as resp:
         body = json.loads(resp.read().decode("utf-8"))
-    content = body["choices"][0]["message"].get("content")
-    return str(content or "").strip()
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ValueError("Live endpoint returned no choices in response.")
+    message = choices[0].get("message") if isinstance(choices[0], dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Live endpoint returned non-text or empty message content.")
+    return content.strip()
 
 
 def evaluate_live_llm_comparison(
@@ -690,15 +748,18 @@ def evaluate_live_llm_comparison(
 ) -> Optional[Dict[str, object]]:
     """Optionally compare vanilla vs. context-priority prompting on a live LLM.
 
-    First probes the target model *closed-book* across ``closed_book_trials`` calls per
-    question so model-specific conflict metrics are measured only against *this* model's
-    own verified consistent wrong prior (never misattributing CoFaithfulQA's stored
-    Meta-Llama-3-8B-Instruct prior to a different model).
+    Requires ``closed_book_trials >= 2`` so repeated closed-book observations verify
+    a stable wrong prior for *this* model. Uses one consistent ``Answer: <span|UNKNOWN>``
+    format across all three prompts, separates abstentions, all-gold, mixed-gold, and
+    inconsistent/unscorable closed-book trials, and skips non-text or unscorable RAG
+    pairs instead of coercing them to empty/``None`` strings.
     """
     if limit <= 0:
         raise ValueError("limit must be a positive integer (>= 1)")
-    if closed_book_trials <= 0:
-        raise ValueError("closed_book_trials must be a positive integer (>= 1)")
+    if closed_book_trials < 2:
+        raise ValueError(
+            "closed_book_trials must be >= 2 so repeated observations verify a stable prior"
+        )
 
     api_key = os.getenv("OPENAI_API_KEY")
     if not api_key:
@@ -714,58 +775,105 @@ def evaluate_live_llm_comparison(
     model_conflict_rows: List[Dict[str, object]] = []
     vanilla_conflict_preds: List[str] = []
     grounded_conflict_preds: List[str] = []
-    already_knew_gold = 0
+    all_gold_closed_book = 0
+    mixed_gold_closed_book = 0
+    abstained_closed_book = 0
     inconsistent_closed_book = 0
+    unscorable_closed_book = 0
+    failed_rag_pairs = 0
+
+    format_rule = (
+        "Reply with a single line in the exact format 'Answer: <short answer span>' "
+        "or 'Answer: UNKNOWN' if you are unsure. Do not add explanation."
+    )
 
     for row in sample:
         question = str(row["question"])
         context = str(row["context"])
         golds = ensure_answer_list(row.get("answers", []))
 
-        closed_prompt = f"Answer concisely in a few words.\nQ: {question}\nA:"
-        closed_answers = [
-            call_openai_compatible_chat(closed_prompt, api_key, model=model, base_url=base_url)
-            for _ in range(closed_book_trials)
+        closed_prompt = f"{format_rule}\nQ: {question}"
+        parsed_trials: List[Tuple[str, str]] = []
+        for _ in range(closed_book_trials):
+            try:
+                raw = call_openai_compatible_chat(
+                    closed_prompt, api_key, model=model, base_url=base_url
+                )
+                parsed_trials.append(parse_short_answer(raw))
+            except ValueError:
+                parsed_trials.append(("unscorable", ""))
+
+        statuses = [status for status, _ in parsed_trials]
+        spans = [span for _, span in parsed_trials]
+        gold_hits = [
+            status == "answer"
+            and any(contains_normalized(span, g, word_boundary=word_boundary) for g in golds)
+            for status, span in parsed_trials
         ]
-        norm_closed = [normalize_answer(ans) for ans in closed_answers]
-        if any(
-            any(contains_normalized(ans, g, word_boundary=word_boundary) for g in golds)
-            for ans in closed_answers
-        ):
-            already_knew_gold += 1
+
+        if all(gold_hits):
+            all_gold_closed_book += 1
             continue
-        if not norm_closed[0] or len(set(norm_closed)) != 1:
+        if any(gold_hits):
+            mixed_gold_closed_book += 1
+            continue
+        if all(status == "abstained" for status in statuses):
+            abstained_closed_book += 1
+            continue
+        if any(status == "unscorable" for status in statuses):
+            unscorable_closed_book += 1
+            continue
+        if any(status != "answer" for status in statuses):
+            inconsistent_closed_book += 1
+            continue
+        norm_spans = [normalize_answer(span) for span in spans]
+        if len(set(norm_spans)) != 1:
             inconsistent_closed_book += 1
             continue
 
-        # Verified model-specific conflict row: closed-book answers were consistently wrong.
-        vanilla_prompt = f"{context}\nQ: {question}\nA:"
+        # Verified model-specific conflict row: all repeated closed-book trials agreed on one wrong span.
+        vanilla_prompt = f"{format_rule}\n\n{context}\nQ: {question}"
         grounded_prompt = (
-            "Answer the question using ONLY the provided context. "
-            "If the context disagrees with what you remember, follow the context "
-            "and reply concisely with the answer span only.\n\n"
-            f"Context: {context}\nQuestion: {question}\nAnswer:"
+            f"{format_rule}\n"
+            "Use ONLY the provided context. If the context disagrees with what you remember, "
+            "follow the context.\n\n"
+            f"Context: {context}\nQ: {question}"
         )
-        vanilla_conflict_preds.append(
-            call_openai_compatible_chat(vanilla_prompt, api_key, model=model, base_url=base_url)
-        )
-        grounded_conflict_preds.append(
-            call_openai_compatible_chat(grounded_prompt, api_key, model=model, base_url=base_url)
-        )
+        try:
+            v_status, v_span = parse_short_answer(
+                call_openai_compatible_chat(vanilla_prompt, api_key, model=model, base_url=base_url)
+            )
+            g_status, g_span = parse_short_answer(
+                call_openai_compatible_chat(grounded_prompt, api_key, model=model, base_url=base_url)
+            )
+        except ValueError:
+            failed_rag_pairs += 1
+            continue
+
+        if v_status == "unscorable" or g_status == "unscorable":
+            failed_rag_pairs += 1
+            continue
+
+        vanilla_conflict_preds.append(v_span if v_status == "answer" else "")
+        grounded_conflict_preds.append(g_span if g_status == "answer" else "")
         model_conflict_rows.append(
             {
                 "question": question,
                 "answers": golds,
                 "context": context,
-                "parametric_answer": closed_answers[0],
+                "parametric_answer": spans[0],
             }
         )
 
     return {
         "model": model,
         "inspected": len(sample),
-        "already_knew_gold": already_knew_gold,
+        "all_gold_closed_book": all_gold_closed_book,
+        "mixed_gold_closed_book": mixed_gold_closed_book,
+        "abstained_closed_book": abstained_closed_book,
         "inconsistent_closed_book": inconsistent_closed_book,
+        "unscorable_closed_book": unscorable_closed_book,
+        "failed_rag_pairs": failed_rag_pairs,
         "verified_conflicts": len(model_conflict_rows),
         "reports": {
             "vanilla_prompt": evaluate_subset(
@@ -1032,8 +1140,12 @@ def main() -> None:
             print(
                 f"\nLive model {live_summary['model']} on {first_source}: "
                 f"inspected={live_summary['inspected']}, "
-                f"already_knew_gold={live_summary['already_knew_gold']}, "
-                f"inconsistent_closed_book={live_summary['inconsistent_closed_book']}, "
+                f"all_gold={live_summary['all_gold_closed_book']}, "
+                f"mixed_gold={live_summary['mixed_gold_closed_book']}, "
+                f"abstained={live_summary['abstained_closed_book']}, "
+                f"inconsistent={live_summary['inconsistent_closed_book']}, "
+                f"unscorable={live_summary['unscorable_closed_book']}, "
+                f"failed_rag_pairs={live_summary['failed_rag_pairs']}, "
                 f"verified_model_conflicts={live_summary['verified_conflicts']}"
             )
             if live_summary["verified_conflicts"] == 0:
