@@ -185,9 +185,32 @@ _ABSTENTION_PHRASES = {
 }
 
 
+_ABSTENTION_PREFIXES = (
+    "i dont know",
+    "i do not know",
+    "i cannot determine",
+    "i cant determine",
+    "i cannot answer",
+    "i cant answer",
+    "i am not sure",
+    "im not sure",
+    "i am unsure",
+    "im unsure",
+    "cannot determine",
+    "cant determine",
+    "cannot answer",
+    "cant answer",
+    "not enough information",
+    "insufficient information",
+)
+
+
 def _is_abstention(norm_text: str) -> bool:
-    """Return True when normalized text exactly matches a canonical refusal/abstention phrase."""
-    return norm_text in _ABSTENTION_PHRASES
+    """Return True when normalized text is a canonical refusal or starts with an explicit refusal clause."""
+    return norm_text in _ABSTENTION_PHRASES or any(
+        norm_text == prefix or norm_text.startswith(prefix + " ")
+        for prefix in _ABSTENTION_PREFIXES
+    )
 
 
 def _stability_key(span: str) -> str:
@@ -740,13 +763,20 @@ def _build_chat_endpoint_and_opener(base_url: str):
     return base_url.rstrip("/") + "/chat/completions", opener
 
 
-def parse_short_answer(raw_response: str, max_words: int = 12) -> Tuple[str, str]:
+def parse_short_answer(
+    raw_response: str,
+    max_words: int = 12,
+    known_answers: Sequence[str] = (),
+) -> Tuple[str, str]:
     """Extract and validate a single-line concise answer span from a structured reply.
 
     Returns ``(status, span)`` where ``status`` is one of:
     - ``"abstained"``: explicit refusal / ``UNKNOWN`` response (never promoted to a prior).
     - ``"unscorable"``: empty, multi-line (to avoid ignoring self-corrections), or verbose prose.
     - ``"answer"``: validated single-line answer span ready for stability and recall checks.
+
+    If ``known_answers`` is supplied and an ``Answer:``-prefixed span exactly matches a
+    known gold answer (such as a song or film title), it is never misclassified as an abstention.
     """
     if not isinstance(raw_response, str) or not raw_response.strip():
         return "unscorable", ""
@@ -762,9 +792,10 @@ def parse_short_answer(raw_response: str, max_words: int = 12) -> Tuple[str, str
     norm = normalize_answer(span)
     if not norm:
         return "unscorable", ""
-    if _is_abstention(norm):
+    matches_known = any(exact_match_score(span, ans) == 1.0 for ans in known_answers)
+    if not matches_known and _is_abstention(norm):
         return "abstained", ""
-    if len(norm.split()) > max_words:
+    if not matches_known and len(norm.split()) > max_words:
         return "unscorable", ""
     return "answer", span
 
@@ -871,7 +902,7 @@ def evaluate_live_llm_comparison(
                 raw = call_openai_compatible_chat(
                     closed_prompt, api_key, model=model, base_url=base_url
                 )
-                parsed_trials.append(parse_short_answer(raw))
+                parsed_trials.append(parse_short_answer(raw, known_answers=golds))
             except EmptyModelResponseError:
                 parsed_trials.append(("unscorable", ""))
 
@@ -914,13 +945,15 @@ def evaluate_live_llm_comparison(
         )
         try:
             v_status, v_span = parse_short_answer(
-                call_openai_compatible_chat(vanilla_prompt, api_key, model=model, base_url=base_url)
+                call_openai_compatible_chat(vanilla_prompt, api_key, model=model, base_url=base_url),
+                known_answers=golds,
             )
             if v_status == "unscorable":
                 failed_rag_pairs += 1
                 continue
             g_status, g_span = parse_short_answer(
-                call_openai_compatible_chat(grounded_prompt, api_key, model=model, base_url=base_url)
+                call_openai_compatible_chat(grounded_prompt, api_key, model=model, base_url=base_url),
+                known_answers=golds,
             )
         except EmptyModelResponseError:
             failed_rag_pairs += 1
