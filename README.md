@@ -229,6 +229,7 @@ Explore our extensive list of cutting-edge RAG techniques:
 | 36 | Advanced 🔬 | MemoRAG | [<img src="https://img.shields.io/badge/GitHub-View-blue" height="20">](https://github.com/NirDiamant/RAG_TECHNIQUES/blob/main/all_rag_techniques/memorag.ipynb) [<img src="https://colab.research.google.com/assets/colab-badge.svg" height="20">](https://colab.research.google.com/github/NirDiamant/RAG_Techniques/blob/main/all_rag_techniques/memorag.ipynb) |
 | 37 | Special Technique 🌟 | Sophisticated Controllable Agent | [<img src="https://img.shields.io/badge/GitHub-View-blue" height="20">](https://github.com/NirDiamant/Controllable-RAG-Agent) |
 | 38 | Foundational 🌱 | Document Parsing with Mistral OCR 4.1 (sponsored by Mistral AI) | [<img src="https://img.shields.io/badge/GitHub-View-blue" height="20">](https://github.com/NirDiamant/RAG_Techniques/blob/main/all_rag_techniques/document_parsing_with_mistral_ocr.ipynb) [<img src="https://colab.research.google.com/assets/colab-badge.svg" height="20">](https://colab.research.google.com/github/NirDiamant/RAG_Techniques/blob/main/all_rag_techniques/document_parsing_with_mistral_ocr.ipynb) |
+| 39 | Evaluation 📊 | Context-Memory Conflict Diagnostics (CoFaithfulQA) | [<img src="https://img.shields.io/badge/GitHub-View-blue" alt="View Context-Memory Conflict Diagnostics on GitHub" height="20">](https://github.com/NirDiamant/RAG_Techniques/blob/main/evaluation/context_memory_conflict_diagnostics.ipynb) [<img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open Context-Memory Conflict Diagnostics in Colab" height="20">](https://colab.research.google.com/github/NirDiamant/RAG_Techniques/blob/main/evaluation/context_memory_conflict_diagnostics.ipynb) [<img src="https://img.shields.io/badge/Script-Python-green" alt="View Context-Memory Conflict Diagnostics Runnable Script" height="20">](https://github.com/NirDiamant/RAG_Techniques/blob/main/all_rag_techniques_runnable_scripts/context_memory_conflict_diagnostics.py) |
 
 ### 🌱 Foundational RAG Techniques
 
@@ -551,6 +552,20 @@ Explore our extensive list of cutting-edge RAG techniques:
 
     #### Implementation 🛠️
     - Evaluate RAG pipelines using multiple open-source metrics against the FIQA financial dataset.
+
+<!-- a new list, so this entry shows the number of its table row -->
+39. **Context-Memory Conflict Diagnostics (CoFaithfulQA) ⚖️**
+    - **Python (stdlib)**: [<img src="https://img.shields.io/badge/GitHub-View-blue" alt="View Context-Memory Conflict Diagnostics on GitHub" height="20">](https://github.com/NirDiamant/RAG_Techniques/blob/main/evaluation/context_memory_conflict_diagnostics.ipynb) [<img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open Context-Memory Conflict Diagnostics in Colab" height="20">](https://colab.research.google.com/github/NirDiamant/RAG_Techniques/blob/main/evaluation/context_memory_conflict_diagnostics.ipynb)
+    - **[Runnable Script](all_rag_techniques_runnable_scripts/context_memory_conflict_diagnostics.py)**
+
+    #### Overview 🔎
+    Diagnosing whether a wrong RAG answer stems from retrieval or prompt-packing loss versus a context–memory conflict where the LLM ignores accurate retrieved evidence in favor of stale parametric memory, using deterministic, judge-free metrics (`ConR`, `MemR`, `MR`) on CoFaithfulQA.
+
+    #### Implementation 🛠️
+    - 🔍 **Stage-by-Stage Failure Triage:** Separates retrieval misses, prompt-packing drops, and genuine context–memory conflicts using paired closed-book and context-augmented checks.
+    - 📏 **Deterministic Judge-Free Metrics:** Computes normalized Context Recall (`ConR`), Memory Recall (`MemR`), Memorization Ratio (`MR`), 4-way outcome splits, and gold–prior overlap audits with zero API keys required.
+    - 📊 **Aggregation Hygiene:** Compares per-source macro-averaged `MR`, ratio-of-means `MR`, and micro-pooled `MR` across CoFaithfulQA's six QA sources, and contrasts natural conflicts (CoFaithfulQA) against corrupted-context conflicts (ClashEval).
+    - 🔌 **Optional Live LLM Hook:** Runs out of the box with only the Python standard library against the pinned `chengpingan/CoFaithfulQA` dataset, with an optional OpenAI-compatible evaluation hook via `OPENAI_API_KEY`.
 
 ### 🧠 Memory-Augmented Retrieval
 

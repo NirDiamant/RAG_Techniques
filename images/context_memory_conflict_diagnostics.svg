@@ -1,0 +1,133 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg viewBox="0 0 1160 440" width="100%" xmlns="http://www.w3.org/2000/svg" style="max-width: 100%; font-family: 'trebuchet ms', verdana, arial, sans-serif;">
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L0,6 L9,3 z" fill="#334155"/>
+    </marker>
+    <marker id="arrow-muted" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L0,6 L9,3 z" fill="#64748B"/>
+    </marker>
+  </defs>
+  <style>
+    .bg { fill: #FFFFFF; }
+    .stage-label { fill: #475569; font-size: 12px; font-weight: bold; letter-spacing: 0.5px; }
+    .box-input { fill: #EEF2FF; stroke: #6366F1; stroke-width: 1.6px; rx: 8px; }
+    .box-gate { fill: #F8FAFC; stroke: #475569; stroke-width: 1.6px; rx: 8px; }
+    .box-miss { fill: #FEF3C7; stroke: #D97706; stroke-width: 1.5px; rx: 8px; }
+    .box-good { fill: #DCFCE7; stroke: #16A34A; stroke-width: 1.6px; rx: 8px; }
+    .box-bad { fill: #FEE2E2; stroke: #DC2626; stroke-width: 1.6px; rx: 8px; }
+    .box-neutral { fill: #F1F5F9; stroke: #64748B; stroke-width: 1.5px; rx: 8px; }
+    .box-metric { fill: #EDE9FE; stroke: #7C3AED; stroke-width: 1.8px; rx: 8px; }
+    .title { fill: #0F172A; font-size: 14px; font-weight: bold; }
+    .sub { fill: #475569; font-size: 11.5px; }
+    .edge-label { fill: #334155; font-size: 11px; font-weight: bold; }
+    .arrow { stroke: #334155; stroke-width: 1.8px; fill: none; }
+    .arrow-muted { stroke: #64748B; stroke-width: 1.5px; stroke-dasharray: 4 3; fill: none; }
+    .caption { fill: #475569; font-size: 12px; }
+  </style>
+
+  <rect class="bg" x="0" y="0" width="1160" height="440"/>
+
+  <!-- Stage headers -->
+  <text class="stage-label" x="115" y="28" text-anchor="middle">1. PAIRED INPUTS</text>
+  <text class="stage-label" x="455" y="28" text-anchor="middle">2. STAGE-BY-STAGE FAILURE TRIAGE</text>
+  <text class="stage-label" x="790" y="28" text-anchor="middle">3. 4-WAY OUTCOME SPLIT</text>
+  <text class="stage-label" x="1035" y="28" text-anchor="middle">4. COFAITHFULQA METRICS</text>
+
+  <!-- Column 1: Inputs -->
+  <rect class="box-input" x="20" y="55" width="190" height="68"/>
+  <text class="title" x="115" y="83" text-anchor="middle">Question + Context</text>
+  <text class="sub" x="115" y="103" text-anchor="middle">top-k chunks &amp; evidence</text>
+
+  <rect class="box-input" x="20" y="160" width="190" height="68"/>
+  <text class="title" x="115" y="188" text-anchor="middle">Closed-Book Prior</text>
+  <text class="sub" x="115" y="208" text-anchor="middle">stable parametric answer</text>
+
+  <rect class="box-input" x="20" y="265" width="190" height="68"/>
+  <text class="title" x="115" y="293" text-anchor="middle">RAG Prediction</text>
+  <text class="sub" x="115" y="313" text-anchor="middle">answer given packed prompt</text>
+
+  <!-- Column 2: Triage Gates -->
+  <rect class="box-gate" x="260" y="55" width="175" height="68"/>
+  <text class="title" x="347" y="83" text-anchor="middle">Gate 1: Retrieval</text>
+  <text class="sub" x="347" y="103" text-anchor="middle">evidence chunk in top-k?</text>
+
+  <rect class="box-miss" x="260" y="165" width="175" height="58"/>
+  <text class="title" x="347" y="190" text-anchor="middle">Retrieval Miss</text>
+  <text class="sub" x="347" y="209" text-anchor="middle">fix index / query / ranker</text>
+
+  <rect class="box-gate" x="475" y="55" width="175" height="68"/>
+  <text class="title" x="562" y="83" text-anchor="middle">Gate 2: Packing</text>
+  <text class="sub" x="562" y="103" text-anchor="middle">evidence in final prompt?</text>
+
+  <rect class="box-miss" x="475" y="165" width="175" height="58"/>
+  <text class="title" x="562" y="190" text-anchor="middle">Packing Drop</text>
+  <text class="sub" x="562" y="209" text-anchor="middle">fix chunking / truncation</text>
+
+  <rect class="box-gate" x="368" y="265" width="282" height="68"/>
+  <text class="title" x="509" y="292" text-anchor="middle">Gate 3: Conflict Scorer</text>
+  <text class="sub" x="509" y="312" text-anchor="middle">normalize &amp; match gold vs. memory</text>
+
+  <!-- Column 3: 4-way outcomes -->
+  <rect class="box-good" x="700" y="55" width="180" height="58"/>
+  <text class="title" x="790" y="80" text-anchor="middle">Context-Only</text>
+  <text class="sub" x="790" y="99" text-anchor="middle">follows evidence → ConR</text>
+
+  <rect class="box-bad" x="700" y="133" width="180" height="58"/>
+  <text class="title" x="790" y="158" text-anchor="middle">Memory-Only</text>
+  <text class="sub" x="790" y="177" text-anchor="middle">repeats prior → MemR</text>
+
+  <rect class="box-bad" x="700" y="211" width="180" height="58"/>
+  <text class="title" x="790" y="236" text-anchor="middle">Hedged (Both)</text>
+  <text class="sub" x="790" y="255" text-anchor="middle">strict precedence → MemR</text>
+
+  <rect class="box-neutral" x="700" y="289" width="180" height="58"/>
+  <text class="title" x="790" y="314" text-anchor="middle">Neither</text>
+  <text class="sub" x="790" y="333" text-anchor="middle">other generation error</text>
+
+  <!-- Column 4: Metrics -->
+  <rect class="box-metric" x="930" y="70" width="210" height="106"/>
+  <text class="title" x="1035" y="98" text-anchor="middle">Per-Source Scores</text>
+  <text class="sub" x="1035" y="120" text-anchor="middle">ConR (higher is better)</text>
+  <text class="sub" x="1035" y="139" text-anchor="middle">MemR (lower is better)</text>
+  <text class="sub" x="1035" y="158" text-anchor="middle">MR = MemR / (MemR + ConR)</text>
+
+  <rect class="box-metric" x="930" y="215" width="210" height="106"/>
+  <text class="title" x="1035" y="243" text-anchor="middle">6-Source Aggregation</text>
+  <text class="sub" x="1035" y="265" text-anchor="middle">Macro Avg of per-source MR</text>
+  <text class="sub" x="1035" y="284" text-anchor="middle">vs. Ratio of Macro Means</text>
+  <text class="sub" x="1035" y="303" text-anchor="middle">vs. Micro-Pooled MR</text>
+
+  <!-- Edges -->
+  <line class="arrow" x1="210" y1="89" x2="252" y2="89" marker-end="url(#arrow)"/>
+  <line class="arrow" x1="347" y1="123" x2="347" y2="157" marker-end="url(#arrow)"/>
+  <text class="edge-label" x="357" y="145">No</text>
+
+  <line class="arrow" x1="435" y1="89" x2="467" y2="89" marker-end="url(#arrow)"/>
+  <text class="edge-label" x="451" y="81" text-anchor="middle">Yes</text>
+
+  <line class="arrow" x1="562" y1="123" x2="562" y2="157" marker-end="url(#arrow)"/>
+  <text class="edge-label" x="572" y="145">No</text>
+
+  <path class="arrow" d="M 650,89 L 672,89 L 672,246 L 509,246 L 509,257" marker-end="url(#arrow)"/>
+  <text class="edge-label" x="662" y="81">Yes</text>
+
+  <path class="arrow" d="M 210,194 L 235,194 L 235,286 L 360,286" marker-end="url(#arrow)"/>
+  <line class="arrow" x1="210" y1="306" x2="360" y2="306" marker-end="url(#arrow)"/>
+
+  <!-- Gate 3 to 4-way outcomes -->
+  <path class="arrow" d="M 650,299 L 678,299 L 678,84 L 692,84" marker-end="url(#arrow)"/>
+  <path class="arrow" d="M 678,162 L 692,162" marker-end="url(#arrow)"/>
+  <path class="arrow" d="M 678,240 L 692,240" marker-end="url(#arrow)"/>
+  <path class="arrow" d="M 678,299 L 678,318 L 692,318" marker-end="url(#arrow)"/>
+
+  <!-- Outcomes to metrics -->
+  <path class="arrow" d="M 880,84 L 906,84 L 906,105 L 922,105" marker-end="url(#arrow)"/>
+  <path class="arrow" d="M 880,162 L 906,162 L 906,125 L 922,125" marker-end="url(#arrow)"/>
+  <path class="arrow" d="M 880,240 L 906,240 L 906,145 L 922,145" marker-end="url(#arrow)"/>
+  <line class="arrow-muted" x1="880" y1="318" x2="922" y2="318" marker-end="url(#arrow-muted)"/>
+  <line class="arrow" x1="1035" y1="176" x2="1035" y2="207" marker-end="url(#arrow)"/>
+
+  <!-- Bottom note -->
+  <text class="caption" x="580" y="395" text-anchor="middle">Isolate retrieval and prompt-packing failures before attributing errors to parametric memory; score natural conflicts (CoFaithfulQA) separately from corrupted contexts (ClashEval).</text>
+</svg>
