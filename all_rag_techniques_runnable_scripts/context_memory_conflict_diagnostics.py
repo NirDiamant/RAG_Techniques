@@ -160,6 +160,9 @@ _ABSTENTION_PHRASES = {
     "unknown",
     "i dont know",
     "i do not know",
+    "do not know",
+    "dont know answer",
+    "do not know answer",
     "i dont know answer",
     "i do not know answer",
     "unsure",
@@ -188,14 +191,17 @@ _ABSTENTION_PHRASES = {
 _ABSTENTION_PREFIXES = (
     "i dont know",
     "i do not know",
+    "do not know",
     "i cannot determine",
     "i cant determine",
     "i cannot answer",
     "i cant answer",
     "i am not sure",
     "im not sure",
+    "not sure",
     "i am unsure",
     "im unsure",
+    "unsure",
     "cannot determine",
     "cant determine",
     "cannot answer",
@@ -262,7 +268,7 @@ def normalize_answer(text: str) -> str:
     """Lowercase text and strip ASCII punctuation, English articles, and extra whitespace."""
     if not text:
         return ""
-    lowered = str(text).lower()
+    lowered = str(text).replace("\u2212", "-").lower()
     no_punct = lowered.translate(_PUNCT_TABLE)
     no_articles = _ARTICLE_RE.sub(" ", no_punct)
     return " ".join(no_articles.split())
@@ -398,7 +404,7 @@ def diagnose_rag_failure(
     elif closed_has_gold and rag_has_gold:
         disposition = "unverified_agreement"
         next_step = "Both closed-book and RAG match gold; accurate, but does not prove context override."
-    elif not closed_has_gold and rag_has_gold and not rag_repeats_closed:
+    elif not closed_has_gold and rag_has_gold and not (has_closed_prior and rag_repeats_closed):
         if closed_book_consistent and has_closed_prior:
             disposition = "faithful_override"
             next_step = "Model overrode a verified stable wrong prior and followed the supporting passage."
