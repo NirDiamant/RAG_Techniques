@@ -1,3 +1,7 @@
+<div align="right">
+  <b>English</b> · <a href="README.zh.md">简体中文</a>
+</div>
+
 <!-- launch-banner-099: remove when the $0.99 launch price ends -->
 <div align="center">
 
