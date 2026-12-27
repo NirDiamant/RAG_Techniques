@@ -13,7 +13,7 @@ A decision guide to building AI agents that work: 28 chapters, 148 illustrations
 # Advanced RAG Techniques 🚀
 ### Elevating Your Retrieval-Augmented Generation Systems
 
-A community-driven hub of **42+ runnable notebooks** covering RAG techniques from foundational to cutting-edge - the intuition, the code, and the references to build more accurate, context-rich retrieval systems.
+A community-driven hub of **43+ runnable notebooks** covering RAG techniques from foundational to cutting-edge - the intuition, the code, and the references to build more accurate, context-rich retrieval systems.
 
 </div>
 
@@ -187,7 +187,7 @@ Contributions make this better - propose ideas, share techniques, or give feedba
 
 Explore our extensive list of cutting-edge RAG techniques:
 
-> **Recently added:** Document Parsing with [Mistral OCR 4.1](https://mistr.al/ocr-nir-github) (sponsored by Mistral AI), MemoRAG (memory-augmented retrieval), End-to-End RAG Evaluation, Open-RAG-Eval, JSON RAG. **42 notebooks** and growing.
+> **Recently added:** Advanced Hybrid Retrieval with Citations, Document Parsing with [Mistral OCR 4.1](https://mistr.al/ocr-nir-github) (sponsored by Mistral AI), MemoRAG (memory-augmented retrieval), End-to-End RAG Evaluation, Open-RAG-Eval, JSON RAG. **43 notebooks** and growing.
 
 | # | Category | Technique | View |
 |---|----------|-----------|------|
@@ -229,6 +229,7 @@ Explore our extensive list of cutting-edge RAG techniques:
 | 36 | Advanced 🔬 | MemoRAG | [<img src="https://img.shields.io/badge/GitHub-View-blue" height="20">](https://github.com/NirDiamant/RAG_TECHNIQUES/blob/main/all_rag_techniques/memorag.ipynb) [<img src="https://colab.research.google.com/assets/colab-badge.svg" height="20">](https://colab.research.google.com/github/NirDiamant/RAG_Techniques/blob/main/all_rag_techniques/memorag.ipynb) |
 | 37 | Special Technique 🌟 | Sophisticated Controllable Agent | [<img src="https://img.shields.io/badge/GitHub-View-blue" height="20">](https://github.com/NirDiamant/Controllable-RAG-Agent) |
 | 38 | Foundational 🌱 | Document Parsing with Mistral OCR 4.1 (sponsored by Mistral AI) | [<img src="https://img.shields.io/badge/GitHub-View-blue" height="20">](https://github.com/NirDiamant/RAG_Techniques/blob/main/all_rag_techniques/document_parsing_with_mistral_ocr.ipynb) [<img src="https://colab.research.google.com/assets/colab-badge.svg" height="20">](https://colab.research.google.com/github/NirDiamant/RAG_Techniques/blob/main/all_rag_techniques/document_parsing_with_mistral_ocr.ipynb) |
+| 39 | Advanced Retrieval 🚀 | Advanced Hybrid Retrieval with Citations | [<img src="https://img.shields.io/badge/GitHub-View-blue" height="20">](https://github.com/NirDiamant/RAG_Techniques/blob/main/all_rag_techniques/advanced_hybrid_retrieval_with_citations.ipynb) [<img src="https://colab.research.google.com/assets/colab-badge.svg" height="20">](https://colab.research.google.com/github/NirDiamant/RAG_Techniques/blob/main/all_rag_techniques/advanced_hybrid_retrieval_with_citations.ipynb) |
 
 ### 🌱 Foundational RAG Techniques
 
@@ -493,6 +494,18 @@ Explore our extensive list of cutting-edge RAG techniques:
     - **Multi-model RAG with Multimedia Captioning**: [<img src="https://img.shields.io/badge/GitHub-View-blue" height="20">](https://github.com/NirDiamant/RAG_Techniques/blob/main/all_rag_techniques/multi_model_rag_with_captioning.ipynb) [<img src="https://colab.research.google.com/assets/colab-badge.svg" height="20">](https://colab.research.google.com/github/NirDiamant/RAG_Techniques/blob/main/all_rag_techniques/multi_model_rag_with_captioning.ipynb) - Caption and store all the other multimedia data like pdfs, ppts, etc., with text data in vector store and retrieve them together.
     - **Multi-model RAG with Colpali**: [<img src="https://img.shields.io/badge/GitHub-View-blue" height="20">](https://github.com/NirDiamant/RAG_Techniques/blob/main/all_rag_techniques/multi_model_rag_with_colpali.ipynb) [<img src="https://colab.research.google.com/assets/colab-badge.svg" height="20">](https://colab.research.google.com/github/NirDiamant/RAG_Techniques/blob/main/all_rag_techniques/multi_model_rag_with_colpali.ipynb) - Instead of captioning convert all the data into image, then find the most relevant images and pass them to a vision large language model.
     
+
+39. Advanced Hybrid Retrieval with Citations 🚀
+    - **Notebook**: [<img src="https://img.shields.io/badge/GitHub-View-blue" height="20">](https://github.com/NirDiamant/RAG_Techniques/blob/main/all_rag_techniques/advanced_hybrid_retrieval_with_citations.ipynb) [<img src="https://colab.research.google.com/assets/colab-badge.svg" height="20">](https://colab.research.google.com/github/NirDiamant/RAG_Techniques/blob/main/all_rag_techniques/advanced_hybrid_retrieval_with_citations.ipynb)
+
+    #### Overview 🔎
+    Combine BM25 retrieval with vector retrieval, merge both rankings with reciprocal rank fusion, and rerank with phrase and coverage features. Every chunk keeps its source and page number so answers cite the supporting page. The tutorial also flags instruction like document text, abstains when trusted evidence is weak, and measures recall, mean reciprocal rank and citation accuracy.
+
+    #### Implementation 🛠️
+    - **BM25 Retrieval:** Score exact terms and rare words with a transparent ranking formula.
+    - **Vector Retrieval:** Score TF IDF vectors with cosine similarity.
+    - **Rank Fusion and Reranking:** Merge both rankings and add credit for exact phrases and question term coverage.
+    - **Guardrails and Evaluation:** Exclude flagged chunks from evidence, refuse unsupported answers, and report retrieval and citation metrics.
 
 ### 🔁 Iterative and Adaptive Techniques
 
