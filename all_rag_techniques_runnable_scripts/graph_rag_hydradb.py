@@ -3,20 +3,19 @@
 The vector half is FAISS, on the client. HydraDB has no vector index. The graph
 half is Chunk and Entity nodes in a HydraDB server, queried with Cypher.
 
-The Cypher strings below were checked against ghcr.io/hydra-db/hydradb:latest
-(image version 0.5.0) on 2026-11-28. Two things that notebook text often gets
-wrong were rejected by that server, and the code follows what the server did:
+The Cypher strings below were checked against
+ghcr.io/hydra-db/hydradb@sha256:dad3ed19f3dd4ceb8d2e304a6e2bcc23259faef107aabbfd04c0d93b9caf5ae7
+(image version 0.6.0) on 2026-12-31. The walk still uses one outgoing hop and
+one incoming hop, repeated once, because that pair is enough for two hops in
+either direction. A single-statement MERGE of a RELATED edge keeps one edge per
+pair and does not honour a relationship id. The UNWIND form below, with the
+relationship id in the MERGE and the predicate set afterwards, keeps one edge
+per id, so two predicates between the same pair both survive, and running it
+again does not add a third edge.
 
-- A variable-length walk only runs when the start id is the source of the
-  arrows. Anchoring the right-hand node, or leaving the pattern undirected,
-  is rejected. One hop with the anchor on the right does work, so the walk
-  below asks for the outgoing hop and the incoming hop, then repeats that
-  from the nodes it just found. Two rounds is the two-hop limit.
-- A single-statement MERGE of a RELATED edge keeps one edge per pair and does
-  not honour a relationship id. The UNWIND form below, with the relationship id
-  in the MERGE and the predicate set afterwards, keeps one edge per id, so two
-  predicates between the same pair both survive, and running it again does not
-  add a third edge.
+Before a rebuild, nodes marked with this tutorial name are deleted. Unrelated
+nodes in the same graph are left alone. Chunk ids include a fingerprint of the
+current chunk text, so an edited corpus does not reuse the previous chunk ids.
 """
 
 import argparse
@@ -46,16 +45,21 @@ CHUNK_OVERLAP = 0
 DEFAULT_URL = "http://127.0.0.1:8443"
 DEFAULT_GRAPH = "default"
 DEFAULT_CELL = "cell-0"
+TUTORIAL = "graph_rag_hydradb"
+IMAGE = (
+    "ghcr.io/hydra-db/hydradb@"
+    "sha256:dad3ed19f3dd4ceb8d2e304a6e2bcc23259faef107aabbfd04c0d93b9caf5ae7"
+)
 
 CHUNK_UPSERT = (
     "UNWIND $rows AS row "
     "MERGE (n {id: row.id}) "
-    "SET n:Chunk, n.chunk_index = row.chunk_index"
+    "SET n:Chunk, n.chunk_index = row.chunk_index, n.tutorial = row.tutorial"
 )
 ENTITY_UPSERT = (
     "UNWIND $rows AS row "
     "MERGE (n {id: row.id}) "
-    "SET n:Entity, n.name = row.name, n.kind = row.kind"
+    "SET n:Entity, n.name = row.name, n.kind = row.kind, n.tutorial = row.tutorial"
 )
 MENTIONS_WRITE = (
     "UNWIND $rows AS row CREATE (a {id: row.src})-[:MENTIONS]->(b {id: row.dst})"
@@ -69,8 +73,7 @@ RELATED_WRITE = (
     "SET r.predicate = row.predicate"
 )
 # Kept so a reader can see the form the server accepts. Retrieval itself uses
-# the one-hop pair below: a variable-length pattern only walks when $id is the
-# source, so it cannot express "either direction".
+# the one-hop pair below.
 FORWARD_WALK = (
     "MATCH (a {id: $id})-[:RELATED*1..2]->(b) RETURN DISTINCT b.id AS id"
 )
@@ -83,8 +86,19 @@ CHUNKS_FOR_ENTITY = (
     "MATCH (c:Chunk)-[:MENTIONS]->(e {id: $eid}) RETURN c.id AS id"
 )
 ENTITY_NAME = "MATCH (e:Entity {id: $id}) RETURN e.name AS name"
-COUNT_CHUNKS = "MATCH (n:Chunk) RETURN count(*) AS n"
-COUNT_ENTITIES = "MATCH (n:Entity) RETURN count(*) AS n"
+LIST_TUTORIAL_CHUNKS = (
+    "MATCH (n:Chunk) WHERE n.tutorial = $tutorial RETURN n.id AS id"
+)
+LIST_TUTORIAL_ENTITIES = (
+    "MATCH (n:Entity) WHERE n.tutorial = $tutorial RETURN n.id AS id"
+)
+DELETE_NODES = "UNWIND $rows AS row MATCH (n {id: row.id}) DETACH DELETE n"
+COUNT_CHUNKS = (
+    "MATCH (n:Chunk) WHERE n.tutorial = $tutorial RETURN count(*) AS n"
+)
+COUNT_ENTITIES = (
+    "MATCH (n:Entity) WHERE n.tutorial = $tutorial RETURN count(*) AS n"
+)
 
 PARAGRAPHS = [
     (
@@ -141,6 +155,19 @@ def normalize_name(name):
 
 def normalize_predicate(predicate):
     return "_".join(normalize_name(predicate).split())
+
+
+def corpus_fingerprint(texts):
+    joined = "\n\n".join(texts)
+    return hashlib.blake2b(joined.encode("utf-8"), digest_size=16).hexdigest()
+
+
+def chunk_node_id(fingerprint, index):
+    return stable_int(f"{TUTORIAL}:chunk:{fingerprint}:{index}")
+
+
+def entity_node_id(name):
+    return stable_int(f"{TUTORIAL}:entity:{normalize_name(name)}")
 
 
 class HydraClient:
@@ -242,14 +269,18 @@ def split_corpus(text):
 
 def chunks_from_store(store):
     """Chunk records in FAISS index order. Text stays in the store."""
-    chunks = []
+    records = []
     for index, doc_id in sorted(store.index_to_docstore_id.items()):
         text = store.docstore.search(doc_id).page_content
+        records.append({"chunk_index": index, "text": text})
+    fingerprint = corpus_fingerprint([record["text"] for record in records])
+    chunks = []
+    for record in records:
         chunks.append(
             {
-                "id": stable_int(f"chunk:{index}"),
-                "chunk_index": index,
-                "text": text,
+                "id": chunk_node_id(fingerprint, record["chunk_index"]),
+                "chunk_index": record["chunk_index"],
+                "text": record["text"],
             }
         )
     return chunks
@@ -277,6 +308,13 @@ def extract_question_names(llm, question):
     return [normalize_name(name) for name in data.get("names") or [] if str(name).strip()]
 
 
+def add_mention(mentions, seen_mentions, chunk_id, entity_id):
+    pair = (chunk_id, entity_id)
+    if pair not in seen_mentions:
+        seen_mentions.add(pair)
+        mentions.append({"src": chunk_id, "dst": entity_id})
+
+
 def build_graph(chunks, extractions):
     """Turn per-chunk extraction into nodes and edges with stable ids."""
     entities = {}
@@ -289,7 +327,7 @@ def build_graph(chunks, extractions):
         key = normalize_name(name)
         if not key:
             return None
-        eid = stable_int(f"entity:{key}")
+        eid = entity_node_id(key)
         entities.setdefault(eid, {"id": eid, "name": key, "kind": "other"})
         return eid
 
@@ -300,16 +338,17 @@ def build_graph(chunks, extractions):
                 continue
             kind = normalize_name(item.get("kind") or "other") or "other"
             entities[eid]["kind"] = kind
-            pair = (chunk["id"], eid)
-            if pair not in seen_mentions:
-                seen_mentions.add(pair)
-                mentions.append({"src": chunk["id"], "dst": eid})
+            add_mention(mentions, seen_mentions, chunk["id"], eid)
         for item in extracted.get("relations") or []:
             src = entity_id(item.get("source", ""))
             dst = entity_id(item.get("target", ""))
             predicate = normalize_predicate(item.get("predicate", ""))
             if src is None or dst is None or not predicate or src == dst:
                 continue
+            # A relation names two entities in this chunk even when the
+            # entities list omitted them. Connect both ends to the chunk.
+            add_mention(mentions, seen_mentions, chunk["id"], src)
+            add_mention(mentions, seen_mentions, chunk["id"], dst)
             # The batch MERGE keeps one edge per relationship id. Key it on
             # the predicate so a second fact between the same pair is kept.
             rel_key = (src, predicate, dst)
@@ -338,18 +377,44 @@ def write_rows(client, cypher, rows):
             client.query(cypher, {"rows": batch})
 
 
+def clear_tutorial_graph(client):
+    """Delete nodes this tutorial wrote. Leave every other node in the graph."""
+    ids = []
+    seen = set()
+    for cypher in (LIST_TUTORIAL_CHUNKS, LIST_TUTORIAL_ENTITIES):
+        for node_id in client.column(cypher, {"tutorial": TUTORIAL}):
+            if node_id not in seen:
+                seen.add(node_id)
+                ids.append(node_id)
+    write_rows(client, DELETE_NODES, [{"id": node_id} for node_id in ids])
+    return len(ids)
+
+
 def write_graph(client, chunks, entities, mentions, related):
-    """Labels first, then edges. Re-running this does not stack edges."""
+    """Clear this tutorial's previous nodes, then write labels and edges."""
+    clear_tutorial_graph(client)
     write_rows(
         client,
         CHUNK_UPSERT,
-        [{"id": chunk["id"], "chunk_index": chunk["chunk_index"]} for chunk in chunks],
+        [
+            {
+                "id": chunk["id"],
+                "chunk_index": chunk["chunk_index"],
+                "tutorial": TUTORIAL,
+            }
+            for chunk in chunks
+        ],
     )
     write_rows(
         client,
         ENTITY_UPSERT,
         [
-            {"id": entity["id"], "name": entity["name"], "kind": entity["kind"]}
+            {
+                "id": entity["id"],
+                "name": entity["name"],
+                "kind": entity["kind"],
+                "tutorial": TUTORIAL,
+            }
             for entity in entities
         ],
     )
@@ -378,7 +443,7 @@ def seed_entities(client, chunk_ids, question_names):
                 seen.add(eid)
                 found.append(eid)
     for name in question_names:
-        eid = stable_int(f"entity:{normalize_name(name)}")
+        eid = entity_node_id(name)
         rows = client.rows(ENTITY_NAME, {"id": eid})
         if rows and rows[0][0] and eid not in seen:
             seen.add(eid)
@@ -403,9 +468,8 @@ def forward_only(client, seed_ids):
 def expand_entities(client, seed_ids, hops=2):
     """Entities within `hops` RELATED steps, treating each edge as traversable either way.
 
-    Undirected patterns are rejected, and a variable-length pattern is rejected
-    unless the start id is the source. Each round therefore sends two directed
-    queries. The start ids are excluded: a cycle would otherwise return them.
+    Each round sends two directed queries: one outgoing hop and one incoming
+    hop. The start ids are excluded: a cycle would otherwise return them.
     """
     seeds = set(seed_ids)
     seen = set(seeds)
@@ -425,8 +489,13 @@ def expand_entities(client, seed_ids, hops=2):
     return found
 
 
-def graph_chunks(client, expanded_ids, chunks_by_id, limit):
-    """Chunks that mention an expanded entity, ranked by how many they mention."""
+def graph_chunks(client, expanded_ids, chunks_by_id, limit, exclude_ids=None):
+    """Chunks that mention an expanded entity, ranked by how many they mention.
+
+    Ids missing from the current chunk store, and ids already chosen as FAISS
+    entry chunks, are dropped before `limit` is applied.
+    """
+    exclude_ids = set(exclude_ids or [])
     hits = {}
     for eid in expanded_ids:
         for cid in client.column(CHUNKS_FOR_ENTITY, {"eid": eid}):
@@ -438,11 +507,14 @@ def graph_chunks(client, expanded_ids, chunks_by_id, limit):
             chunks_by_id.get(item[0], {}).get("chunk_index", 0),
         ),
     )
+    eligible = [
+        (cid, eids)
+        for cid, eids in ranked
+        if cid in chunks_by_id and cid not in exclude_ids
+    ]
     picked = []
-    for cid, eids in ranked[:limit]:
-        chunk = chunks_by_id.get(cid)
-        if chunk is None:
-            continue
+    for cid, eids in eligible[:limit]:
+        chunk = chunks_by_id[cid]
         names = []
         for eid in eids:
             rows = client.rows(ENTITY_NAME, {"id": eid})
@@ -469,10 +541,14 @@ def retrieve(client, store, chunks, llm, question, top_k, graph_k):
     seeds = seed_entities(client, [chunk["id"] for chunk in entry], names)
     expanded = expand_entities(client, seeds)
     forward = forward_only(client, seeds)
-    extra = graph_chunks(client, expanded, chunks_by_id, graph_k)
-    seen = {chunk["id"] for chunk in entry}
-    graph_only = [item["chunk"] for item in extra if item["chunk"]["id"] not in seen]
-    combined = entry + graph_only
+    extra = graph_chunks(
+        client,
+        expanded,
+        chunks_by_id,
+        graph_k,
+        exclude_ids={chunk["id"] for chunk in entry},
+    )
+    combined = entry + [item["chunk"] for item in extra]
     return {
         "entry": entry,
         "question_names": names,
@@ -542,7 +618,10 @@ def run(questions, top_k, graph_k):
         f"Wrote {len(chunks)} chunks, {len(entities)} entities, "
         f"{len(mentions)} mentions, {len(related)} relations."
     )
-    counts = client.rows(COUNT_CHUNKS)[0][0], client.rows(COUNT_ENTITIES)[0][0]
+    counts = (
+        client.rows(COUNT_CHUNKS, {"tutorial": TUTORIAL})[0][0],
+        client.rows(COUNT_ENTITIES, {"tutorial": TUTORIAL})[0][0],
+    )
     print(f"Server now has {counts[0]} Chunk nodes and {counts[1]} Entity nodes.")
     for question in questions:
         show_result(question, retrieve(client, store, chunks, llm, question, top_k, graph_k))
@@ -556,8 +635,12 @@ def self_test():
 
     texts = split_corpus(CORPUS)
     assert texts == list(PARAGRAPHS), texts
+    fingerprint = corpus_fingerprint(texts)
+    edited = list(texts)
+    edited[0] = edited[0] + " Extra sentence."
+    assert corpus_fingerprint(edited) != fingerprint
 
-    ids = [stable_int(f"chunk:{index}") for index in range(len(texts))]
+    ids = [chunk_node_id(fingerprint, index) for index in range(len(texts))]
     names = [
         "northwind depot",
         "spare turbine blades",
@@ -567,21 +650,75 @@ def self_test():
         "bergen",
     ]
     for name in names:
-        ids.append(stable_int(f"entity:{normalize_name(name)}"))
+        ids.append(entity_node_id(name))
     for src in names:
         for dst in names:
             if src == dst:
                 continue
-            src_id = stable_int(f"entity:{src}")
-            dst_id = stable_int(f"entity:{dst}")
+            src_id = entity_node_id(src)
+            dst_id = entity_node_id(dst)
             ids.append(stable_int(f"related:{src_id}:stores_in:{dst_id}"))
     assert len(ids) == len(set(ids)), "stable_int collision on the sample corpus"
+    assert chunk_node_id(fingerprint, 0) != stable_int("chunk:0")
+    assert entity_node_id("bergen") != stable_int("entity:bergen")
+
+    chunks = [
+        {"id": chunk_node_id(fingerprint, index), "chunk_index": index, "text": text}
+        for index, text in enumerate(texts)
+    ]
+    extractions = [
+        {"entities": [], "relations": [
+            {"source": "Harborline Logistics", "predicate": "stores_in", "target": "Bergen"}
+        ]},
+    ]
+    entities, mentions, related = build_graph(chunks[:1], extractions)
+    mention_pairs = {(row["src"], row["dst"]) for row in mentions}
+    harborline = entity_node_id("harborline logistics")
+    bergen = entity_node_id("bergen")
+    assert (chunks[0]["id"], harborline) in mention_pairs
+    assert (chunks[0]["id"], bergen) in mention_pairs
+    assert len(mentions) == 2
+    assert len(related) == 1
+    assert {entity["name"] for entity in entities} == {
+        "harborline logistics",
+        "bergen",
+    }
+
+    class FakeClient:
+        def column(self, cypher, parameters=None):
+            if cypher == CHUNKS_FOR_ENTITY:
+                return {
+                    1: [10, 20, 30],
+                    2: [20, 40],
+                }.get(parameters["eid"], [])
+            return []
+
+        def rows(self, cypher, parameters=None):
+            names = {1: "alpha", 2: "beta"}
+            if cypher == ENTITY_NAME:
+                return [[names.get(parameters["id"])]]
+            return []
+
+    chunks_by_id = {
+        20: {"id": 20, "chunk_index": 1, "text": "entry"},
+        30: {"id": 30, "chunk_index": 2, "text": "graph-a"},
+        40: {"id": 40, "chunk_index": 3, "text": "graph-b"},
+    }
+    picked = graph_chunks(
+        FakeClient(),
+        [1, 2],
+        chunks_by_id,
+        1,
+        exclude_ids={20},
+    )
+    assert [item["chunk"]["id"] for item in picked] == [30]
 
     assert normalize_name("  Harborline   Logistics ") == "harborline logistics"
     assert normalize_predicate("Stores In") == "stores_in"
 
     assert "UNWIND $rows AS row" in CHUNK_UPSERT
     assert "SET n:Chunk" in CHUNK_UPSERT
+    assert "n.tutorial = row.tutorial" in CHUNK_UPSERT
     assert "SET n:Entity" in ENTITY_UPSERT
     assert MENTIONS_WRITE.startswith("UNWIND $rows AS row CREATE")
     assert "MERGE (s)-[r:RELATED {id: row.rel_id}]->(d)" in RELATED_WRITE
@@ -591,6 +728,11 @@ def self_test():
     assert "*1..2" not in ONE_IN
     assert ONE_IN.index("$id") > ONE_IN.index("]->")
     assert "-[:RELATED]->" in ONE_OUT
+    assert "DETACH DELETE" in DELETE_NODES
+    assert "n.tutorial = $tutorial" in LIST_TUTORIAL_CHUNKS
+    assert IMAGE.endswith(
+        "sha256:dad3ed19f3dd4ceb8d2e304a6e2bcc23259faef107aabbfd04c0d93b9caf5ae7"
+    )
     assert BATCH_LIMIT <= 1024
     print("self-test ok")
     return 0
